@@ -28,6 +28,8 @@ const { renderModelPickerOverlay } = require('./ui/model-picker');
 const { createCheckpointStore, renderRewindPickerOverlay } = require('./ui/rewind-picker');
 const gitOverlayMod = require('./ui/git-overlay');
 const historyOverlayMod = require('./ui/history-overlay');
+const devtoolsPanelMod = require('./ui/devtools-panel');
+const commandPaletteMod = require('./ui/command-palette');
 const { createParticleField, renderUpdateModalOverlay } = require('./ui/update-modal');
 const workflowViewMod = require('./ui/workflow-view');
 const cliUpdater = require('./updater');
@@ -173,6 +175,12 @@ if (!COMMANDS.some(([name]) => name === '/rewind')) {
 if (!COMMANDS.some(([name]) => name === '/git')) {
   COMMANDS.splice(configGroupStart >= 0 ? configGroupStart + 2 : COMMANDS.length, 0, ['/git', 'Interactive git stage, diff preview, commit, and branch modal', 'Git']);
 }
+if (!COMMANDS.some(([name]) => name === '/devtools')) {
+  COMMANDS.splice(configGroupStart >= 0 ? configGroupStart + 3 : COMMANDS.length, 0, ['/devtools', 'Live telemetry, latency flame bars, memory & event inspector', 'View']);
+}
+if (!COMMANDS.some(([name]) => name === '/jump')) {
+  COMMANDS.splice(configGroupStart >= 0 ? configGroupStart + 4 : COMMANDS.length, 0, ['/jump', 'Fuzzy command palette & action launcher (Ctrl+K)', 'Navigation']);
+}
 
 const VERSION = require('../package.json').version;
 const {
@@ -283,6 +291,11 @@ let cursorBlinkTimer = null;
 // { selection: <index into filterHistory()> }. The query lives in the
 // composer input (input.value) so typing/backspace reuse readline.
 let historySearch = null;
+// live telemetry store & fuzzy command palette state (wired into /devtools & Ctrl+K)
+const telemetryStore = devtoolsPanelMod.createTelemetryStore({ maxEvents: 300, maxSamples: 120 });
+let cmdPaletteState = null;
+let cmdPaletteRegions = [];
+let devtoolsRegions = [];
 let chatScroll = 0;
 let sidebarScrollOffset = 0;
 let sidebarMaxScroll = 0;
@@ -2073,6 +2086,12 @@ function executeCommand(line) {
   } else if (command === '/git') {
     openGitOverlay();
     return;
+  } else if (command === '/devtools') {
+    openDevtoolsOverlay();
+    return;
+  } else if (command === '/jump') {
+    openCommandPalette();
+    return;
   } else if (command === '/status') {
     const current = tabs.sessions.find((session) => session.id === tabs.activeId);
     const heading = `Session: ${current ? current.title : '(none)'}\nModel: ${selectedModel}\nDirectory: ${process.cwd()}`;
@@ -2898,6 +2917,69 @@ function openGitOverlay() {
   render();
 }
 
+function openDevtoolsOverlay() {
+  telemetryStore.counters.overlaysOpened += 1;
+  telemetryStore.scrollOffset = 0;
+  devtoolsPanelMod.recordTelemetryEvent(telemetryStore, 'ui', 'Opened DevTools overlay');
+  input.clear();
+  view = 'devtools';
+  render();
+}
+
+function openCommandPalette() {
+  telemetryStore.counters.overlaysOpened += 1;
+  const recentFiles = typeof listWorkspaceFiles === 'function' ? listWorkspaceFiles().slice(0, 40) : [];
+  const index = commandPaletteMod.createCommandIndex({
+    commands: COMMANDS,
+    recentFiles,
+    usageMap: (cmdPaletteState && cmdPaletteState.usageMap) || new Map(),
+  });
+  cmdPaletteState = {
+    index,
+    usageMap: index.usageMap,
+    selection: 0,
+    category: 'All',
+  };
+  input.clear();
+  view = 'cmd-palette';
+  render();
+}
+
+function executePaletteChoice(item) {
+  if (!item) {
+    view = 'home';
+    input.clear();
+    render();
+    return;
+  }
+  if (cmdPaletteState && cmdPaletteState.index) {
+    commandPaletteMod.recordActionUsage(cmdPaletteState.index, item.id);
+  }
+  devtoolsPanelMod.recordTelemetryEvent(telemetryStore, 'cmd', `Palette -> ${item.id}`);
+  view = 'home';
+  input.clear();
+  if (item.command) {
+    executeCommand(item.command);
+    return;
+  }
+  if (item.action === 'open-history') {
+    historySearch = { selection: 0 };
+    view = 'history-search';
+    render();
+    return;
+  }
+  if (item.action === 'cycle-session') {
+    if (!isRunning) cycleSession();
+    return;
+  }
+  if (item.action === 'mention-file' && item.filePath) {
+    input.setValue(`@${item.filePath} `);
+    render();
+    return;
+  }
+  render();
+}
+
 function openModelsOverlay() {
   input.clear();
   const currentModels = modelChoices('');
@@ -3364,6 +3446,27 @@ function compositeActiveOverlay(rows, w, h) {
       selection: historySearch ? historySearch.selection : 0,
     });
     historyOverlayRegions = overlay.regions;
+  } else if (view === 'cmd-palette' && cmdPaletteState) {
+    overlay = commandPaletteMod.renderCommandPaletteOverlay(w, h, {
+      query: input.value.trim(),
+      index: cmdPaletteState.index,
+      category: cmdPaletteState.category,
+      selection: cmdPaletteState.selection,
+    });
+    cmdPaletteRegions = overlay.regions;
+  } else if (view === 'devtools') {
+    const curSess = tabs.sessions.find((s) => s.id === tabs.activeId);
+    overlay = devtoolsPanelMod.renderDevtoolsOverlay(w, h, {
+      store: telemetryStore,
+      tab: telemetryStore.activeTab,
+      query: input.value.trim(),
+      runtime: {
+        model: selectedModel,
+        provider: selectedProvider,
+        sessionTitle: curSess ? curSess.title : 'main',
+      },
+    });
+    devtoolsRegions = overlay.regions;
   } else if (view === 'update' && updateModalState) {
     const um = renderUpdateModalOverlay(w, h, rows, updateModalState);
     updateModalState.particles = um.particles;
@@ -4208,10 +4311,13 @@ function render() {
     return;
   }
   renderInProgress = true;
+  const t0 = process.hrtime.bigint();
   try {
     renderFrame();
   } finally {
     renderInProgress = false;
+    const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+    devtoolsPanelMod.recordRenderFrameTiming(telemetryStore, elapsedMs);
   }
 }
 
@@ -5187,6 +5293,14 @@ async function main() {
       if (!isRunning) createSession();
       return;
     }
+    if (ctrl && key === 'k' && view === 'home') {
+      openCommandPalette();
+      return;
+    }
+    if (ctrl && key === 'y' && view === 'home') {
+      openDevtoolsOverlay();
+      return;
+    }
     if (ctrl && key === 'r' && view === 'home') {
       // CC19 (R4 #22): Ctrl+R opens the history search view over the session's
       // own user messages (chat.messages — the existing history store). The
@@ -5327,6 +5441,82 @@ async function main() {
       render();
       return;
     }
+    if (view === 'cmd-palette' && cmdPaletteState) {
+      if (key === 'escape') {
+        cmdPaletteState = null;
+        view = 'home';
+        input.clear();
+        render();
+        return;
+      }
+      if (key === 'tab' && !ctrl) {
+        const cats = commandPaletteMod.listPaletteCategories(cmdPaletteState.index);
+        const curIdx = cats.indexOf(cmdPaletteState.category);
+        cmdPaletteState.category = cats[(curIdx + 1) % cats.length];
+        cmdPaletteState.selection = 0;
+        render();
+        return;
+      }
+      if (key === 'up' || key === 'down' || key === 'wheelup' || key === 'wheeldown') {
+        const ranked = commandPaletteMod.rankPaletteActions(cmdPaletteState.index, input.value.trim(), cmdPaletteState.category);
+        if (ranked.length) {
+          const step = (key === 'down' || key === 'wheeldown') ? 1 : ranked.length - 1;
+          cmdPaletteState.selection = (cmdPaletteState.selection + step) % ranked.length;
+        }
+        render();
+        return;
+      }
+      if ((str && !ctrl) || key === 'backspace') {
+        cmdPaletteState.selection = 0;
+        render();
+        return;
+      }
+    }
+    if (view === 'devtools') {
+      const tabIds = devtoolsPanelMod.DEVTOOLS_TABS.map((t) => t.id);
+      if (key === 'escape') {
+        view = 'home';
+        input.clear();
+        render();
+        return;
+      }
+      if (key === 'tab' || key === 'right' || key === 'left') {
+        const idx = Math.max(0, tabIds.indexOf(telemetryStore.activeTab));
+        const next = key === 'left' ? (idx + tabIds.length - 1) % tabIds.length : (idx + 1) % tabIds.length;
+        telemetryStore.activeTab = tabIds[next];
+        telemetryStore.scrollOffset = 0;
+        render();
+        return;
+      }
+      if (str && ['1', '2', '3', '4'].includes(str) && !ctrl) {
+        telemetryStore.activeTab = tabIds[Number(str) - 1] || 'overview';
+        telemetryStore.scrollOffset = 0;
+        if (telemetryStore.activeTab === 'events') input.clear();
+        render();
+        return;
+      }
+      if (telemetryStore.activeTab === 'events' && (key === 'up' || key === 'down' || key === 'wheelup' || key === 'wheeldown')) {
+        const delta = (key === 'down' || key === 'wheeldown') ? 1 : -1;
+        telemetryStore.scrollOffset = Math.max(0, (telemetryStore.scrollOffset || 0) + delta);
+        render();
+        return;
+      }
+      if (telemetryStore.activeTab !== 'events' && str === 'c' && !ctrl) {
+        telemetryStore.events.length = 0;
+        devtoolsPanelMod.recordTelemetryEvent(telemetryStore, 'ui', 'Cleared event stream');
+        render();
+        return;
+      }
+      if (telemetryStore.activeTab !== 'events' && str === 'r' && !ctrl) {
+        render();
+        return;
+      }
+      if (telemetryStore.activeTab === 'events' && ((str && !ctrl) || key === 'backspace')) {
+        telemetryStore.scrollOffset = 0;
+        render();
+        return;
+      }
+    }
     if (view === 'bugswatter' && bugswatterState) {
       const bugswatter = require('./bugswatter');
       if (key === 'escape') {
@@ -5428,6 +5618,22 @@ async function main() {
         applyModelChoice(choices[hit.index], '');
       }
       return;
+    }
+    if (view === 'cmd-palette' && cmdPaletteState && key === 'mouseclick' && button === 0) {
+      const hit = (cmdPaletteRegions || []).find((r) => y === r.y && x >= r.x1 && x <= r.x2);
+      if (hit && hit.item) {
+        executePaletteChoice(hit.item);
+        return;
+      }
+    }
+    if (view === 'devtools' && key === 'mouseclick' && button === 0) {
+      const hit = (devtoolsRegions || []).find((r) => y === r.y && x >= r.x1 && x <= r.x2);
+      if (hit && hit.tab) {
+        telemetryStore.activeTab = hit.tab;
+        telemetryStore.scrollOffset = 0;
+        render();
+        return;
+      }
     }
     if (view === 'history-search' && key === 'mouseclick' && button === 0) {
       const hit = (historyOverlayRegions || []).find((r) => r.y === y && x >= r.x1 && x <= r.x2);
@@ -5870,6 +6076,18 @@ async function main() {
       historySearch = null;
       view = 'home';
       if (chosen) input.setValue(chosen);
+      render();
+      return;
+    }
+    if (view === 'cmd-palette' && cmdPaletteState) {
+      const ranked = commandPaletteMod.rankPaletteActions(cmdPaletteState.index, t || input.value.trim(), cmdPaletteState.category);
+      const picked = ranked[cmdPaletteState.selection] ? ranked[cmdPaletteState.selection].item : (ranked[0] ? ranked[0].item : null);
+      executePaletteChoice(picked);
+      return;
+    }
+    if (view === 'devtools') {
+      view = 'home';
+      input.clear();
       render();
       return;
     }
