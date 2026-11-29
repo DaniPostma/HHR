@@ -14,11 +14,12 @@ flowchart TB
 
     TUI --> Agent["Agent Loop (src/agent.js)"]
     Headless --> Agent
+    Launchers -->|IPC / gui-bridge| Agent
 
-    Agent --> Gateway["Multi-Provider Gateway (src/gateway.js, src/providers.js)"]
-    Agent --> Reasoning["Reasoning (src/reasoning/)"]
+    Agent <--> Gateway["Multi-Provider Gateway (src/gateway.js, src/providers.js)"]
+    Agent <--> Reasoning["Reasoning (src/reasoning/)"]
+    Agent <--> Grounding["Grounding & Verify (src/grounding.js, src/evidence.js, src/verify.js)"]
     Agent --> Orchestrator["Workflow & Swarm (src/workflow.js, src/taskgraph.js, src/swarm-scheduler.js)"]
-    Agent --> Grounding["Grounding & Verify (src/grounding.js, src/evidence.js, src/verify.js)"]
 
     Orchestrator --> Tools["Tool Executor & Contracts (src/tools.js, src/tool-contracts.js)"]
     Tools --> TX["Atomic TX Journal (src/tx.js, src/multiapply.js)"]

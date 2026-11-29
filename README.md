@@ -128,9 +128,11 @@ flowchart TB
 
     TUI --> Agent["Agent Loop & Reasoning"]
     Headless --> Agent
-    Agent --> Gateway["Multi-Provider Gateway + Failover"]
+    Native -->|IPC / gui-bridge| Agent
+
+    Agent <--> Gateway["Multi-Provider Gateway + Failover"]
+    Agent <--> Grounding["Grounding & Claim Auditor"]
     Agent --> Workflow["Workflow / TaskGraph / Swarm"]
-    Agent --> Grounding["Grounding & Claim Auditor"]
 
     Workflow --> TX["Atomic TX Journal & Tools"]
     TX --> Intel["AST Repair • LSP Mux • BM25 Search • Bytecode VM"]
