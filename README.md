@@ -4,156 +4,172 @@
 
 <br />
 
-![Version](https://img.shields.io/badge/Version-3.5.0-d97757?style=for-the-badge)
-![Codename](https://img.shields.io/badge/Codename-Obsidian--Foundry-1f2937?style=for-the-badge)
-![Node](https://img.shields.io/badge/Node.js-%3E%3D18-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)
-![C++20](https://img.shields.io/badge/C%2B%2B20-HHR--Studio-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)
-![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20macOS%20%7C%20Windows-0f172a?style=for-the-badge)
-
-<p align="center">
-  <strong>An AI-native terminal coding assistant, multi-agent workflow orchestrator, and C++20 studio runtime — built for relentless execution without hallucinations.</strong>
-</p>
-
-[Features](#-core-capabilities) • [Architecture](#-architecture) • [Quick Start](#-quick-start) • [Commands](#-slash-commands) • [Verification](#-verification--self-checks)
+![Version](https://img.shields.io/badge/v3.5.0-d97757?style=flat-square)
+![Node](https://img.shields.io/badge/Node-%3E%3D18-339933?style=flat-square&logo=nodedotjs&logoColor=white)
+![C++20](https://img.shields.io/badge/C%2B%2B20-hhr--studio-00599C?style=flat-square&logo=cplusplus&logoColor=white)
+![OS](https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-111827?style=flat-square)
 
 </div>
 
----
+Terminal coding agent, multi-provider orchestrator, and native C++20 studio (`hhr-studio`).
 
-## ⚡ What is HHR?
-
-**HHR (`hhr-ai`)** is a full-spectrum **Hyper-Horizon Reasoning** coding system combining a 60fps multi-session terminal UI, an adaptive multi-provider LLM gateway, an anti-hallucination grounding engine, a native **C++20** studio core (`hhr-studio`), and a Python desktop GUI.
-
-Instead of treating an LLM like a stateless autocomplete box, HHR wraps model reasoning in **deterministic engineering primitives**: journaled atomic multi-file transactions, AST-level repair, LSP multiplexing, hybrid BM25/fuzzy indexing, bytecode VM verification, and checkpointed swarm workflows.
+Built around a 60fps multi-session TUI, journaled atomic multi-file edits, AST/JSON repair, LSP multiplexing, hybrid BM25 + fuzzy code search, and checkpointed workflows.
 
 ---
 
-## 🧠 Core Capabilities
+## Install
 
-| Subsystem | What It Does |
-| :--- | :--- |
-| **Adaptive Multi-Provider Gateway** | Native Anthropic Messages API (streaming `tool_use` & thinking deltas), OpenAI, Google Gemini, OpenRouter, DeepSeek, Groq, Ollama, LM Studio, Kilo Code, and custom OpenAI/Anthropic endpoints with automatic `429`/`5xx` failover. |
-| **Anti-Hallucination Grounding** | Live workspace repo snapshot per turn, strict Read-Before-Edit guard, closest-match `edit_file` diagnostics, sloppy-JSON tool-call repair, and post-response `file:line` claim auditing. |
-| **Workflow & Swarm Orchestration** | Task-graph execution (`workflow.js`, `taskgraph.js`, `swarm-scheduler.js`) with disk checkpoints, `Ctrl+Z`/`Ctrl+X` pause/resume, and 12 built-in workflow presets (`bugfix`, `feature`, `refactor`, `security-audit`, `perf-profile`, etc.). |
-| **Code Intelligence & Repair** | Hybrid BM25 + fuzzy search (`hybrid-search.js`), LSP multiplexer (`lsp-mux.js`), AST repair (`ast-repair.js`), bytecode VM verification (`bytecode-vm.js`), episodic memory write-back, and `/bugswatter` automated codebase sweeps. |
-| **Atomic Transactions & Rollback** | Journaled multi-file patches (`tx.js`, `multiapply.js`) that commit together or roll back cleanly, paired with `/rewind`, `/undo`, and timeline/evidence views. |
-| **60fps Multi-Session TUI** | Tabbed sessions, mode-colored composer, `@file`/`@dir` inline context attachment, word-level diffs, `Ctrl+R` history search, ANSI-256 fallback ladder, and auto context compaction at 70%/85% budget. |
-| **Native C++20 Studio (`hhr-studio`)** | Compiled C++20 core (`hhr_studio_core`) with docking, editor, LSP integration, profiler, VCS, crash handler, and live preview subsystems. |
-
----
-
-## 🏗️ Architecture
-
-```mermaid
-flowchart TB
-    CLI["bin/hhr.js (CLI & TUI Entry)"] --> Router["CLI / Command Router"]
-    Router --> TUI["60fps TUI Compositor & Multi-Session Tabs"]
-    Router --> Headless["Headless & Studio Launchers"]
-
-    TUI --> Agent["Agent Loop & Hyper-Horizon Reasoning"]
-    Agent --> Gateway["Multi-Provider Gateway & Failover"]
-    Agent --> Orchestrator["Workflow & Swarm Scheduler"]
-    Agent --> Grounding["Grounding, Evidence & Claim Auditor"]
-
-    Orchestrator --> Tools["Tool Contracts & Atomic TX Journal"]
-    Tools --> Intel["AST Repair • LSP Mux • BM25 Search • Bytecode VM"]
-    Tools --> DevTools["DevTools Suite (Security, Complexity, Callgraph, Probe)"]
-
-    Headless --> Studio["Native C++20 hhr-studio (CMake)"]
-    Headless --> GUI["Python Desktop GUI (gui/)"]
-```
-
----
-
-## 🚀 Quick Start
-
-### 1. Terminal CLI & TUI (`Node.js >= 18`)
+Requires **Node.js >= 18** and **npm >= 9**.
 
 ```bash
-# Install dependencies
+git clone https://github.com/DaniPostma/HHR.git
+cd HHR
 npm install
+npm link
+```
 
-# Launch the interactive TUI
-npm start
-# or
+Run `hhr` from any project directory, or run directly without linking:
+
+```bash
 node bin/hhr.js
 ```
 
-Run a one-off or targeted CLI workflow:
+### Build native C++20 `hhr-studio` (optional)
 
-```bash
-node bin/hhr.js --help
-node bin/hhr.js providers
-node bin/hhr.js doctor
-node bin/hhr.js run --provider <id> --mode build
-```
-
-### 2. Native C++20 Studio (`hhr-studio`)
+Requires **CMake >= 3.16** and a **C++20** compiler (`g++` or `clang++`).
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure
+./build/hhr-studio
 ```
 
----
-
-## 🧪 Verification & Self-Checks
-
-HHR ships with syntax linting, unit/integration tests, smoke tests, and subsystem self-checks:
+### Build native GTK4 GUI addon (optional, Linux)
 
 ```bash
-# Full verification pipeline (lint + tests + all self-checks + manifest)
-npm run verify
-
-# Individual checks
-npm run lint:all
-npm test
-npm run selfcheck:all
-npm run smoke
+npm run build:gui
+hhr --gui
 ```
 
 ---
 
-## ⌨️ Slash Commands
+## Usage
 
-HHR includes **70+ slash commands** and **34 built-in expert skills** (`$skill-name`), accessible from the scrollable `/` popup in the composer.
+```bash
+# Start interactive TUI in current directory
+hhr
+
+# Headless single-task run (exit 0 on verified completion, 1 otherwise)
+hhr run "fix failing auth tests" --provider anthropic --mode build --json
+
+# Diagnostics & provider setup
+hhr providers
+hhr doctor
+hhr diag --fast
+
+# Built-in codebase tools
+hhr audit                 # security, dep graph, git diff risk
+hhr bugswatter            # scan hotspots, run smoke tests, write BUGSWATTER.md
+hhr index                 # build structural symbol index
+hhr dead-exports          # find unreferenced JS exports
+hhr todos                 # scan TODO/FIXME/HACK tags
+hhr budget                # check oversized files & code budget
+hhr licenses              # audit SPDX licenses
+```
+
+### Providers
+
+Configure providers interactively inside the TUI via `/provider` (keys are stored in `~/.hhr/config.json` with `0600` permissions).
+
+Supported out of the box:
+- **Anthropic** (native Messages API, streaming `tool_use` + thinking deltas)
+- **OpenAI**, **Google Gemini**, **OpenRouter**, **DeepSeek**, **Groq**, **Kilo Code**
+- **Ollama** & **LM Studio** (local, offline-first)
+- Any custom OpenAI- or Anthropic-compatible endpoint via `/provider add`
+
+Automatic failover with backoff on `429` / `5xx`.
+
+---
+
+## What's Inside
+
+- **60fps Multi-Session TUI** (`src/compositor.js`, `src/ui/`): Tabbed sessions, mode-colored composer, `@file` / `@dir` autocomplete & inline attachment, word-level diffs, `Ctrl+R` prompt history search, ANSI-256 fallback, and auto context compaction at 70% / 85% budget.
+- **Grounding & Verification** (`src/grounding.js`, `src/evidence.js`, `src/verify.js`): Per-turn repo snapshot, Read-Before-Edit guard, closest-match `edit_file` diagnostics, broken-JSON tool-call repair (`src/jsonrepair.js`), and post-response `file:line` claim checks.
+- **Atomic File Transactions** (`src/tx.js`, `src/multiapply.js`): Multi-file patches stage through a journal — all files commit together or roll back cleanly (`/undo`, `/rewind`, `/rollback`).
+- **Workflow & Swarm Engine** (`src/workflow.js`, `src/taskgraph.js`, `src/swarm-scheduler.js`): Task-graph execution with disk checkpoints, `Ctrl+Z` / `Ctrl+X` pause & resume, and 12 presets (`bugfix`, `feature`, `refactor`, `review`, `security-audit`, `perf-profile`, `migration`, `test-hardening`, `hotfix`, `release-prep`, `docs-sync`, `cleanup`).
+- **Code Intelligence** (`src/hybrid-search.js`, `src/lsp-mux.js`, `src/ast-repair.js`, `src/bytecode-vm.js`, `src/episodic-brain.js`): BM25 + fuzzy search, LSP multiplexer, AST repair, bytecode VM self-checks, and session memory write-back.
+- **Native Studio & GUI** (`src/studio/`, `include/`, `gui/`): C++20 desktop studio core (docking, editor, LSP, profiler, VCS, preview) and native GTK4 / Python GUI.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    CLI["bin/hhr.js"] --> Router["src/cli/router.js"]
+    Router --> TUI["60fps TUI Compositor"]
+    Router --> Headless["Headless Runner / Subcommands"]
+    Router --> Native["C++20 hhr-studio & GTK4 GUI"]
+
+    TUI --> Agent["Agent Loop & Reasoning"]
+    Headless --> Agent
+    Agent --> Gateway["Multi-Provider Gateway + Failover"]
+    Agent --> Workflow["Workflow / TaskGraph / Swarm"]
+    Agent --> Grounding["Grounding & Claim Auditor"]
+
+    Workflow --> TX["Atomic TX Journal & Tools"]
+    TX --> Intel["AST Repair • LSP Mux • BM25 Search • Bytecode VM"]
+    TX --> DevTools["DevTools (Security, Complexity, Callgraph, Probe)"]
+```
+
+---
+
+## Slash Commands
+
+Inside the TUI, type `/` to open the scrollable command menu (70+ commands, 34 built-in `$skills`).
 
 <details>
-<summary><strong>Explore Command Categories</strong></summary>
+<summary>Command reference</summary>
 
-- **Workflow & Planning**: `/workflow`, `/wf`, `/plan`, `/graph`, `/waves`, `/resume`, `/presets`, `/mode [build|plan|review|architect]`
-- **Models & Providers**: `/provider`, `/models`, `/model`, `/permissions`, `/grounding [strict|standard|off]`, `/think`, `/think-trace`
-- **Code & Diagnostics**: `/bugswatter`, `/quickfix`, `/find`, `/tree`, `/grep`, `/refs`, `/callgraph`, `/smells`, `/audit-sec`, `/risk`, `/schema`
-- **Git, Diffs & Safety**: `/git`, `/gitlog`, `/branches`, `/diff`, `/stash`, `/undo`, `/rewind`, `/rollback`, `/evidence`, `/timeline`
-- **Sessions & Context**: `/sessions`, `/new`, `/rename`, `/close`, `/context`, `/compact`, `/export`, `/copy`, `/history`, `/bookmarks`
-- **Ops & Telemetry**: `/doctor`, `/health`, `/status`, `/cost`, `/bench`, `/microbench`, `/metrics`, `/ports`, `/deps`, `/env`, `/probe`, `/logs`, `/tests`, `/untested`, `/watch`
+- **Workflow**: `/workflow`, `/wf`, `/plan`, `/graph`, `/waves`, `/resume`, `/presets`, `/mode [build|plan|review|architect]`
+- **Models & Safety**: `/provider`, `/models`, `/model`, `/permissions`, `/grounding [strict|standard|off]`, `/think`, `/think-trace`
+- **Code & Audit**: `/bugswatter`, `/quickfix`, `/find`, `/tree`, `/grep`, `/refs`, `/callgraph`, `/smells`, `/audit-sec`, `/risk`, `/schema`
+- **Git & Rollback**: `/git`, `/gitlog`, `/branches`, `/diff`, `/stash`, `/undo`, `/rewind`, `/rollback`, `/evidence`, `/timeline`
+- **Sessions**: `/sessions`, `/new`, `/rename`, `/close`, `/context`, `/compact`, `/export`, `/copy`, `/history`, `/bookmarks`
+- **Diagnostics**: `/doctor`, `/health`, `/status`, `/cost`, `/bench`, `/microbench`, `/metrics`, `/ports`, `/deps`, `/env`, `/probe`, `/logs`, `/tests`, `/untested`, `/watch`
 
 </details>
 
 ---
 
-## 📁 Project Structure
+## Testing & Verification
 
-```text
-.
-├── bin/               # CLI entrypoints (hhr.js)
-├── src/               # Core agent, TUI compositor, gateway, workflow, reasoning, tools & devtools
-│   ├── cli/           # CLI command router & subcommands
-│   ├── reasoning/     # Context packer, tree-of-thought, hyper-horizon reasoning
-│   ├── studio/        # Native C++20 studio engine (docking, editor, LSP, profiler, VCS)
-│   ├── swarm/         # Multi-agent swarm coordination
-│   ├── ui/            # TUI views (workflow, sidebar, transcript, pickers, overlays)
-│   └── devtools/      # Security scanner, complexity radar, AST queries, HTTP probe, etc.
-├── include/           # C++20 headers for hhr-studio
-├── gui/               # Python desktop GUI & native bridge
-├── hack/ & trade/     # Specialized runtime modules & bridges
-├── scripts/           # Manifest & build scripts
-└── tests/             # JS test suite & C++ studio tests
+```bash
+npm run verify         # lint + tests + all subsystem self-checks + manifest
+npm run lint:all       # node --check across all JS files
+npm test               # JS test suite
+npm run selfcheck:all  # VM, hybrid search, shortcuts, loader, attach, autosel, diagnostics
+npm run smoke          # TUI smoke test (tui-smoke.sh)
+```
+
+For C++20 studio tests:
+
+```bash
+ctest --test-dir build --output-on-failure
 ```
 
 ---
 
-<div align="center">
-  <sub>Built by <a href="https://github.com/DaniPostma">Dani Postma</a> in the Netherlands 🇳🇱</sub>
-</div>
+## Layout
+
+```text
+bin/         CLI entrypoints (hhr.js, hhr-studio.js)
+src/         Agent loop, TUI, gateway, workflow, reasoning, tools, devtools
+src/studio/  C++20 studio core (docking, editor, LSP, profiler, VCS)
+include/     C++20 headers
+gui/         Native GTK4 C++ addon & Python desktop GUI
+hack/        Workbench runtime & native bridge
+trade/       Market/strategy runtime & bridge
+scripts/     Manifest & helper scripts
+tests/       JS & C++ test suites
+```
