@@ -8,6 +8,7 @@
 ![Node](https://img.shields.io/badge/Node-%3E%3D18-339933?style=flat-square&logo=nodedotjs&logoColor=white)
 ![C++20](https://img.shields.io/badge/C%2B%2B20-hhr--studio-00599C?style=flat-square&logo=cplusplus&logoColor=white)
 ![OS](https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-111827?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
 </div>
 
@@ -172,10 +173,21 @@ ctest --test-dir build --output-on-failure
 
 ---
 
+## Docs
+
+- [Architecture](./docs/architecture.md) — Node.js runtime, C++20 `hhr-studio`, and GTK4 addon overview
+- [CLI & Commands](./docs/cli-and-commands.md) — CLI flags, `hhr run`, `hhr --crawl`, keybindings, and slash commands
+- [Providers & Configuration](./docs/providers-and-config.md) — `~/.hhr/config.json`, providers, failover, and env vars
+- [Workflows, Grounding & Safety](./docs/workflows-and-grounding.md) — grounding engine, atomic transactions, presets, and `/bugswatter`
+- [Building Native Components](./docs/building-native.md) — CMake `hhr-studio`, GTK4 GUI addon, and verification self-checks
+
+---
+
 ## Layout
 
 ```text
 bin/         CLI entrypoints (hhr.js, hhr-studio.js)
+docs/        Documentation
 src/         Agent loop, TUI, gateway, workflow, reasoning, tools, devtools
 src/studio/  C++20 studio core (docking, editor, LSP, profiler, VCS)
 include/     C++20 headers
@@ -185,3 +197,9 @@ trade/       Market/strategy runtime & bridge
 scripts/     Manifest & helper scripts
 tests/       JS & C++ test suites
 ```
+
+---
+
+## License
+
+[MIT](./LICENSE) © 2026 Dani Postma
