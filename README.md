@@ -19,6 +19,16 @@ Built around a 60fps multi-session TUI, journaled atomic multi-file edits, AST/J
 
 ---
 
+## Demo — Built-in Crawler (`hhr --crawl --gui`)
+
+Live multi-host web crawl, deduplication, and markdown report synthesis with follow-up Q&A (took ~5–10 minutes to build):
+
+<p align="center">
+  <img src="./assets/crawler-demo.gif" alt="HHR Crawler GUI demo" width="100%" />
+</p>
+
+---
+
 ## Install
 
 Requires **Node.js >= 18** and **npm >= 9**.
