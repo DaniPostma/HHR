@@ -1,0 +1,30 @@
+# Dependencies & environments
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+compile_commands.json
+
+# Secrets & local state
+.env
+.env.*
+*.key
+*.pem
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Local machine symlink
+HHR-STUDIO

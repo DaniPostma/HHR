@@ -1,0 +1,294 @@
+##  [3.0.1] - 2026-11-23 - workflow 
+
+added code syntax highlighting - to code additions and code deletions 
+-
+added custom providers
+- 
+major ui updates including (" sidebar remake, prompt bar remake, many files and ui components have become modular as their own files individually \
+
+# Changelog
+
+All notable changes to HHR are documented in this file, newest first. The format follows Keep a Changelog.
+
+Note: release history older than 1.5.0 lives in PATCHNOTES.md in this directory.
+
+## [2.5.1] - 2026-11-20 - Steady
+
+### Added
+
+- **Tolerant tool-call JSON (`src/jsonrepair.js`, `agent.js parseArguments`)**: near-JSON from small models (code fences, leading prose, trailing commas, single quotes, unquoted keys, comments, Python `True`/`None`, raw newlines in strings) now parses instead of failing the call. Strict JSON is untouched.
+- **Truncation safety**: arguments cut off mid-way are never repaired; the call is rejected with a "resend smaller" message so a half-written `write_file`/`edit_file` can't corrupt a file.
+- **Two new claim audits (`src/grounding.js`)**: "I updated `path`" with no edit to that path this turn, and `path:line` citations past the end of the file are flagged in the `[Grounding check]` footer.
+
+## [2.5.0] - 2026-11-20 - Context
+
+### Added
+
+- **@-mention inlining (`src/attach.js`)**: `@path/to/file` and `@dir` in a prompt are read locally and attached as numbered-line context (max 8 items, 48 KiB/file, 160 KiB total, project-root only, binaries skipped). A `📎 Attached` note shows what was sent; the model is told not to re-read them.
+
+## [2.4.0] - 2026-11-20 - Vanguard
+
+### Added
+
+- **34 Built-in Expert Engineering Skills (`src/builtin-skills.js`, `src/skills.js`)**: Instant `$skill-name` support across TypeScript, React/Next.js, Node, Python/FastAPI, Rust, Go, Postgres, Docker/K8s, Security Audit, Performance Profiling, Testing, Git Surgery, CSS Design Systems, TUI Terminal rendering, API Design, OAuth/Auth, GraphQL, Redis, CI/CD, Linux, Shell Scripting, Regex, State Machines, Concurrency, Error Resilience, DB Migrations, Monorepos, Observability, Accessibility, Browser Extensions, Crypto, ML Engineering, Refactoring, and Crash Forensics. Local `.agents/skills` files override built-ins automatically, and `/skill-export` writes them to disk.
+- **7 New Workflow Commands (`src/vanguard.js`)**:
+  - `/find <query>` — instant path + content search across the repo without burning an LLM turn.
+  - `/tree [dir] [depth]` — formatted Unicode directory tree with file counts and byte totals.
+  - `/todo [dir]` — scans `TODO`/`FIXME`/`BUG`/`HACK`/`XXX` markers with exact `file:line` pointers.
+  - `/quickfix [target]` — runs fast syntax/lint/git-status pre-checks in-process and sends exact errors to fix in 1 round.
+  - `/bench` — probes active provider `/models` latency alongside live session `t/s` and token telemetry.
+  - `/stash [list|save|pop|apply]` — quick Git working-tree stash management.
+  - `/skill-export [name|all]` — exports built-in skills into `.agents/skills/<name>/SKILL.md`.
+
+### Fixed
+
+- **Smooth Scroll & Trackpad Stability (`src/index.js`)**: Fixed oscillating 1/3x jump multipliers and unclamped bursts in `queueTranscriptWheel` (now clamped cleanly to ±6 lines per tick), fixed inverted mouse-wheel scrolling in `/patchnotes`, and prevented wheel scroll from modulo-wrapping in `/bugswatter`, `/permissions`, and `/sessions`.
+
+## [2.3.1] - 2026-11-20
+
+### Fixed
+
+- **Per-session sidebar `WORKFLOW` scoping**: `sidebarWorkflow()` previously read global `sessionStore.loadWorkflowCheckpoints()` across all closed and background sessions, causing old tasks from closed/other tabs to appear in new chats. Now tracked per `tabs.activeId` in `sessionWorkflows` and cleared on `:clear` / `/clear`.
+
+## [2.3.0] - 2026-11-20 - Discipline
+
+### Improved
+
+- **Zero Command-Spam & Anti-Laziness Workflow (`src/agent.js`)**:
+  - Strengthened system prompt with Think-Before-Tooling discipline: chain shell steps with `&&` into one `run_command`, batch independent read/search calls, never use `run_command` for `cat`/`ls`/`find`/`grep`, and finish edits + combined verification without stopping early.
+  - Added runtime command-spam guard (`consecutiveShellRounds` + multi-shell-per-round detection) that nudges the model to consolidate with `&&` or switch to `read_file`/`search_files`/`find_files`.
+
+## [2.2.2] - 2026-11-20
+
+### Added
+
+- **Interactive `/bugswatter` TUI menu**: running `/bugswatter` opens a fold-out, scrollable folder picker (`↑`/`↓`, mouse wheel, click, live typo-tolerant filtering), followed by an optional focus note (or press `Enter` empty to fix everything). `Tab` toggles report-only vs scan+fix mode.
+
+## [2.2.1] - 2026-11-20
+
+### Improved
+
+- **Targeted `/bugswatter <folder>` with typo & ambiguity handling**: point `/bugswatter` at a path or folder name (`resolveTargetDir`); auto-fixes clear typos (e.g. `compoennts` -> `components`) and refuses to guess when 2+ folders are nearly identical (`server-v1` vs `server-v2`).
+- **Deeper prioritized bug scanning**: detects `assign-in-if`, `unsafe-repeat`, `unsafe-shell-interp`, `unguarded-json`, `unhandled-then`, `empty-catch`, and `TODO`/`FIXME` markers, sorted by severity (`HIGH` -> `MEDIUM` -> `LOW`).
+
+## [2.2.0] - 2026-11-20 - Bugswatter
+
+### Added
+
+- **`/bugswatter` command & `hhr bugswatter` CLI (`src/bugswatter.js`)**:
+  - Scans the codebase for static bug hotspots (empty catch blocks, unguarded `JSON.parse`, `TODO`/`FIXME`/`BUG` markers) and runs detected project lint/test/smoke scripts.
+  - Writes `BUGSWATTER.md` with smoke-test results, flagged hotspots, and a ready-to-run master fix prompt.
+  - Enforces compact, human-readable fix-stamp comments (`// fixed N20Y2026 because <root cause>; now <clean fix>`, where `N20Y2026` = Nov 20, 2026 and `O13Y2027` = Oct 13, 2027).
+  - Supports `/bugswatter report` for dry-run report generation or `/bugswatter [focus]` to scan and fix immediately.
+
+## [2.1.4] - 2026-11-20
+
+### Changed
+
+- Removed the `Predicted` row from the sidebar `TOKEN USAGE` section, keeping `In`, `Out`, `Cache read (%)`, and `Speed (t/s)`.
+
+## [2.1.3] - 2026-11-20
+
+### Fixed
+
+- Removed synthetic stream-burst prediction estimates in `gateway.js` — the sidebar `Predicted` line now only displays real server-reported `accepted_prediction_tokens` / `speculative_tokens` (and `n/a · not reported by provider` when omitted).
+
+## [2.1.2] - 2026-11-20
+
+### Fixed
+
+- Fixed `/` command popup crash (`ReferenceError: padRight is not defined` in `renderInlineSuggestions`) and instant character batch flush when idle in `input.js`.
+- Fixed composer cursor placement & added a blinking `|` caret inline at the typing position (`composer.js` + `index.js`) instead of an inverse block at the far-right wall.
+- Upgraded `/` command popup with OpenCode-style full-row selection highlight, category badges, `↑/↓`/wheel scrolling, `Tab` completion, and `Esc` dismiss.
+
+## [2.1.1] - 2026-11-20
+
+### Fixed
+
+- `settings.js` now resolves `~/.hhr/config.json` dynamically from `HOME` on each read/write instead of caching at module load time.
+
+## [2.1.0] - 2026-11-20 - Apex
+
+### Added
+
+- **Interactive `/provider` TUI (`src/providerview.js`)**: Keyboard + mouse navigable provider manager (`↑/↓`, wheel, click, `↵` activate, `k` set key, `t` live probe, `m` browse models, `a` custom provider wizard, `d` remove).
+- **Scrollable `/` Command Menu & Palette (`src/index.js`, `src/palette.js`)**: Framed inline command dropdown with scrollable window over all commands, category badges, `↑/↓`/mouse-wheel/`PageUp`/`PageDown` scrolling, `Tab` autocomplete, and click-to-run; mouse wheel & page scrolling in `/models`, `/skills`, `/permissions`, and `/sessions`.
+- **Built-in Web Search & Answer-First Workflow (`src/websearch.js`, `src/tools.js`, `src/agent.js`)**: Added `web_search` (SearXNG, Tavily, Brave, or DuckDuckGo HTML) and `fetch_url` tools plus Answer-First prompting so HHR researches external facts instead of guessing.
+- **Stream-Measured Prediction Metrics (`src/gateway.js`, `src/sidebar.js`)**: Tracks multi-token speculative burst streaming when gateways omit explicit prediction usage fields, surfacing `Predicted <N> tok · <X>% predictions` reliably in the sidebar.
+
+## [2.0.2] - 2026-11-20
+
+### Fixed
+
+- Reduced excessive command loops: strengthened targeted search discipline so the agent batches `search_files`/`find_files` instead of running repeated shell commands to locate a single target.
+- Sidebar prediction metrics: now displays predicted token counts and `XX% predictions` even when providers report `accepted_prediction_tokens` without `rejected_prediction_tokens` (computing ratio against `outputTokens`).
+
+## [2.0.1] - 2026-11-20
+
+### Added
+
+- Model generation speed (`t/s`) displayed live in the sidebar under `MODEL` (`▸ Speed: XX.X t/s`), measured per response after time-to-first-token (`ttfbMs`).
+
+## [2.0.0] - 2026-11-20 - Horizon
+
+The Horizon 2.0 release transforms HHR into a full multi-provider, anti-hallucination terminal coding agent on par with OpenCode and Claude Code.
+
+### Added
+
+- **Multi-Provider & Custom Provider Engine (`src/providers.js`, `src/gateway.js`)**:
+  - Built-in providers: Anthropic (native Messages API + streaming `tool_use` + extended thinking), OpenAI, Google Gemini (OpenAI-compatible endpoint), OpenRouter, DeepSeek, Groq, Ollama, LM Studio, and Kilo Code.
+  - Arbitrary custom providers (OpenAI-compatible or Anthropic-compatible) persisted in `~/.hhr/config.json` with `0600` permissions.
+  - Per-request `provider:model` routing (e.g., `anthropic:claude-sonnet-4-5`, `openai:gpt-5`, `ollama:qwen2.5-coder:14b`).
+  - Full `/provider` TUI command suite: `/provider`, `/provider use <id>`, `/provider add <id> <baseUrl> [apiKey] [openai|anthropic]`, `/provider key <id> <key>`, `/provider test [id]`, `/provider remove <id>`.
+- **Anti-Hallucination Grounding Engine (`src/grounding.js`, `src/tools.js`, `src/agent.js`)**:
+  - Live workspace repo snapshot injected into every turn (real directory tree, git branch/dirty state, detected stack, real project scripts).
+  - Read-Before-Edit guard in `strict` grounding mode so existing files cannot be edited blind.
+  - Self-healing `edit_file`: when `old_text` is not found, HHR locates the closest matching lines with 1-based line numbers and verbatim snippet so the model repairs cleanly on the next call.
+  - Post-response claim audit: flags unverified test-pass claims and nonexistent backticked file paths before presenting the final answer.
+- **Workflow Power Commands**:
+  - `/mode [build|plan|review|architect]` — switch persistent agent operating modes.
+  - `/grounding [strict|standard|off]` — configure grounding guard strictness.
+  - `/compact` — summarize older conversation turns while preserving recent context.
+  - `/undo` — inspect or revert tracked working-tree modifications (`git checkout -- .`).
+  - `/doctor` — full environment, provider, auth, grounding, and workspace diagnostics.
+  - New CLI commands & flags: `hhr providers`, `hhr doctor`, and `hhr run --provider <id> --mode <m>`.
+
+## [1.7.1] - 2026-11-08
+
+### Fixed
+
+- Partial-install crash: missing modules now degrade with an install hint instead of crashing.
+- Installer file list now covers all modules — exporter, cost, hooks and autosel were missing from it.
+- Update checker is content-aware: releases carry a manifest fingerprint, so stale same-version trees now refresh instead of being skipped as up-to-date.
+- Fresh installs record their fingerprint at install time, preventing a phantom update badge.
+
+### Changed
+
+- System prompt rewritten on the Claude Code model with do-work-not-loops discipline.
+- Website how-it-works section fixed.
+
+## [1.7.0] - 2026-11-07 - Claude
+
+The Claude wave: the terminal UI is rebuilt to Claude Code's interaction design — the exact Claude palette, a gerund word-spinner with a traveling shimmer band, a composer border that doubles as the permission-mode indicator, numbered approvals with rule persistence and Tab-to-amend, word-level diff highlighting, ⏺/⎿ message markers, a user-message wash, a debounced statusline and an ANSI-256 fallback ladder — while the engine gains in-turn context compaction, a task_state todo tool, a repair escalation ladder, memory write-back, .gitignore respect, UPSTREAMS local models, multi-file atomic apply_patch, @-file mentions, session-wide Ctrl+R history search and model failover on 429/5xx.
+
+### Added
+
+- Exact Claude palette: brand terracotta-orange `#D97757` (shimmer `#EB9F7F`) replaces the washed-out coral accent, with CC-parity success `#4EBA65`, error `#FF6B80`, warning `#FFC107` and the full role tokens (permission `#B1B9F9`, planMode `#48968C`, autoAccept `#AF87FF`, bashBorder `#FD5DB1`, promptBorder `#8A8A8A`).
+- Gerund spinner: 150+ gerund verbs ("Pondering…", "Fermenting…", "Reticulating…") render bold in the brand accent with a traveling lighter shimmer band sweeping across the word, beside a footer of `· esc to interrupt · 12s · ↓ 1.4k tokens` (raw streamed-token delta, not tok/s).
+- Mode-colored composer: the rounded input border color IS the permission mode — idle `promptBorder` grey, plan-mode teal, accept-edits violet, shell-mode magenta — so the active mode is painted where you type.
+- Numbered approval options: permission cards render `1. Yes · 2. Yes, and don't ask again for <rule> · 3. Yes, and full access · 4. No, and tell HHR what to do differently` with keys 1–4 alongside y/a/n; chosen rules persist to settings (`toolRules`) and appear in the option label; `tab to amend` opens an inline comment delivered with the resolution.
+- Word-level diff highlighting: inside changed line pairs, the exact changed runs are colored with word-fg `#38A660`/`#B3596B` over the line tints `#225C2B`/`#7A2936`; rejected previews re-render with the dimmed pair `#47584A`/`#69484D`.
+- ⏺/⎿ message markers: assistant turns open with ⏺ (● on non-macOS terminals) and tool output connects under calls with ⎿.
+- User message wash: user turns sit on a dedicated background wash with `You` (`#7AB4E8`) vs HHR (`#D97757`) label colors.
+- Statusline integration: custom status-line scripts receive JSON on stdin (context %, model, tokens) with a 300 ms debounce; ANSI and OSC 8 output allowed.
+- ANSI-256 fallback ladder: non-truecolor terminals map every theme token to its nearest ANSI-256 index (accent → 209, ok → 86, warn → 221, bad → 203…) before falling back to 16-color ANSI — no more zero-color rendering on 256-color terminals.
+- In-turn context compaction: at 70% of the context budget the oldest history is auto-summarized mid-turn; 85% forces compaction — long sessions keep working without hitting the ceiling.
+- task_state tool (TodoWrite pattern): the agent maintains an ordered todo list — exactly one in_progress, pending → in_progress → completed — rendered live in the sidebar.
+- Repair escalation ladder: failures escalate retry → targeted repair task → replan → user escalation, instead of blind same-approach retries.
+- Memory write-back: verified solutions and failure patterns learned during a session are written back to project memory automatically.
+- .gitignore respect: file search and listing tools skip gitignored paths.
+- UPSTREAMS local models: LM Studio / Ollama OpenAI-compatible endpoints work as first-class providers, offline-first.
+- Multi-file atomic apply_patch: patches touching many files stage through the journaled transaction — all files commit together or all roll back.
+- @-file mentions: `@` in the composer opens file-path completion; mentioned files attach to the message context.
+- Ctrl+R history search: incremental filter over past prompts, now spanning all saved sessions with prefix ranking.
+- Model failover on 429/5xx: rate-limit and server errors fail over to the next configured model/upstream with backoff and a footer notice.
+
+## [1.6.0] - 2026-11-07 - Goated
+
+The goated wave: unlimited model-driven execution (no tool caps, env-tunable rails only), plan-before-act intelligence, checkpointed workflows, and a warm-charcoal + terracotta Obsidian retheme — on top of the reliability core of typed contracts, evidence-gated completion, safe mode, headless automation and free-tier honesty. The frame-diff renderer, progress engine, workflow engine, evidence system and tool contracts are preserved; this is a visual + intelligence upgrade, not a rewrite.
+
+### Added
+
+- Smarter planning: plan-before-act is the default — multi-step requests get model-generated steps with tool hints before any tool runs, a heuristic fallback if the model call fails, and a different approach (a fresh plan) after a failure instead of repeating the broken one; repo instructions (`AGENTS.md`, `CLAUDE.md`, `.hhr/rules.md`) load before starting and what the agent learns about the project carries across turns.
+- Workflow engine with checkpoints and resume: long tasks become tracked workflows with per-step progress in the sidebar and status bar, disk checkpoints, and automatic resume-after-restart (`Ctrl+Z` pause, `Ctrl+X` resume).
+- Warm Obsidian UI: the design system flips from cold blue-dark to warm charcoal (`#1a1a18`) with terracotta (`#d4775c`) and muted indigo accents — a real 40-column gradient progress bar with phase label, elapsed timer and live token counter; tool calls shown inline in the chat with truncated output, duration badges and proper +/- diff colors; hairline boxes, small-caps labels and premium typography. Terminal-native, zero dependencies, and everything still works after the redesign.
+- Streaming reliability: the hard 45s request cutoff became an idle watchdog re-armed on every byte, with SSE keepalives and a long-generation absolute backstop.
+- Typed tool contracts: every tool validates its arguments and outputs against a typed contract before execution and carries a failure category on its result.
+- Evidence-based completion: completion is gated on evidence — recorded file changes, passing verifications (the project's own tests, lint and typechecks) and a reconciliation against the original request; the agent cannot claim done without it.
+- MCP stdio client: JSON-RPC 2.0 over child-process stdio with zero new dependencies, timeouts and lifecycle management; server tools surface as terminal commands via `/mcp`.
+- Headless mode: `hhr run "task" --headless` runs the full engine without the TUI; `--json` / `--events jsonl` emit structured JSONL events (plan, task, tool, verify, evidence, done) for scripts and CI.
+- Safe mode: `--sandbox` runs the session in an isolated git worktree; accept merges the result back into the working tree, discard removes it.
+- Project memory: architecture notes, failure patterns and verified solutions persist per project and are invalidated when their referenced files change.
+- Context management: a per-request budget is allocated across instructions, code, tool results and history; the oldest successful tool output compresses first while error messages stay verbatim.
+- Free-tier honesty: remaining gateway capacity and a context-budget meter show in the status bar and `/health` — the free-model promise states its real limits instead of implying unlimited inference.
+
+### Changed
+
+- Unlimited execution: tool rounds and tool calls are uncapped — no "tool call limit reached"; the model decides when the task is done. Optional safety rails remain env-tunable (`HHR_MAX_TOOL_ROUNDS`, `HHR_MAX_TOOL_CALLS`) and fire only if explicitly set.
+
+## [1.5.3] - 2026-11-07 - Foundry
+
+The engine wave: a verified autonomous execution engine — task graph, parallel execution, verification, HHR Rescue and evidence-gated completion — wrapped in transactional edits, granular permissions, headless automation and free-tier honesty. Additive throughout: 1.5.2 behavior is preserved whenever the new modules are absent.
+
+### Added
+
+- Verified autonomous execution engine (`src/taskgraph.js`, `src/verify.js`, `src/evidence.js`): requests are planned into a dependency-aware task graph with machine-readable contracts (inputs, allowed files, deps, verify command), independent tasks execute concurrently with a bounded concurrency, and the project's own tests, lint and typechecks verify the result. Completion is gated on evidence — recorded file changes, passing verifications and a reconciliation against the original request; the agent cannot claim done without it.
+- HHR Rescue (`src/repair.js`): failures are classified (invalid args, permission, timeout, model, infrastructure, assertion) and answered with one targeted repair task instead of a restart or a blind retry.
+- HHR Explain (`src/explain.js`, `/explain` and Ctrl+E): every significant change ships with a structured explanation — why it was made, what it affects, how it was verified — composed from evidence records and diffs.
+- HHR Safe Mode (`src/worktree.js`, `--sandbox` flag and `sandboxDefault` setting): sessions run against an isolated git worktree; accept merges the result back into the working tree, discard removes it.
+- Transactional file edits (`src/tx.js`): write, edit and apply_patch stage through a journaled transaction with byte-level backups; failures roll back to the originals, staged files are verified before commit, and idempotency keys block duplicate writes on resume.
+- Typed tool contracts (`src/tool-contracts.js`): every tool validates its arguments and outputs against a typed contract and attaches a failure category to results.
+- Granular capability permissions (`src/permissions.js`): read, write, shell, network and destructive capabilities are approved and toggled separately, additively beside the existing modes.
+- Project memory and repository instructions (`src/memory.js`): architecture notes, failure patterns and verified solutions persist per project, are recalled by keyword scoring and are invalidated when their referenced files change; `AGENTS.md`, `CLAUDE.md` and `.hhr/rules.md` are loaded into the system prompt.
+- Context management (`src/context.js`): a character budget is allocated across instructions, code, tool results and history; the oldest successful tool output compresses first while error lines stay verbatim.
+- Model routing with measurement (`src/router.js`): task kinds route to tiers, every call records latency and success, and per-tier reports persist and surface in `/health`.
+- Headless mode (`src/headless.js`): `hhr run "task" --headless` runs the full engine without the TUI; `--json` / `--events jsonl` emit structured JSONL events (plan, task, tool, verify, evidence, done) for scripts and CI.
+- MCP stdio client (`src/mcp.js`): JSON-RPC 2.0 over child-process stdio with zero new dependencies, defensive timeouts and lifecycle management; `/mcp list` and `/mcp call` surface server tools as terminal commands.
+- Searchable history (`src/input.js`): Ctrl+R incrementally filters past prompts.
+- Session branching and rewind (`src/session_store.js`): `forkSession(fromCheckpoint)` and `rewindToCheckpoint` exposed via `/fork`; interrupted tool actions are reconciled on resume through the transaction journal.
+- Config profiles (`src/settings.js`): `quick`, `complex`, `review` and `autonomous` presets switch model, permission mode and workflow autonomy from the palette.
+- Free-tier capacity display (`src/status.js`, `src/router.js`): remaining gateway capacity and a context-budget meter appear in the status bar and `/health`.
+- Benchmarks and trust pack: `scripts/benchmark.sh` and `docs/BENCHMARKS.md` score completed, verified, retries and latency on a fixed three-task fixture suite; `scripts/manifest.mjs` generates a sha256 manifest the installer verifies (abort on mismatch); `docs/SKILLS.md` documents the portable, npm-publishable skill format.
+- Onboarding detection summary: the first-run screen reports the detected stack — node/python, repo state, file count and scripts found.
+- Offline-first: boot and core agent work never require the hosted gateway; `UPSTREAMS` accepts LM Studio/Ollama OpenAI-compatible local endpoints.
+
+### Changed
+
+- Autonomous limits raised: tool rounds 8 to 200 and tool calls 16 to 400 (`HHR_MAX_TOOL_ROUNDS`, `HHR_MAX_TOOL_CALLS`, absolute ceiling 999); subagent caps raised to 60/60 and "limit reached" fires only at the true cap.
+- Cockpit: live task graph, evidence summary and rollback history views join the status bar's context and capacity segments; approval cards gained the granular capability toggles, and Explain and history search gained Ctrl+E / Ctrl+R bindings.
+
+## [1.5.2] - 2026-11-07 - Obsidian
+
+The UI wave: a complete dark design system — warm coral and violet accents, hairline structure, motion polish — plus a diff view, onboarding, and a contrast-audited palette. Visual and UX only; all 1.5.1 behavior, exports and event phases preserved.
+
+### Added
+
+- Obsidian theme (`THEME_160` in `src/theme.js`): every surface, border and text token flipped to dark on a `#0d0e14` base, with warm coral (`#e2937a`) for primary actions and violet (`#8b7cff`) for secondary highlights and model tiers. Legacy color export names are unchanged so consumers flip automatically, and `HHR_NO_COLOR` still disables all color.
+- Section dividers: dim `── LABEL ──` rules (for example `── SESSIONS ──`) label the sidebar, transcript sections, panels and thinking blocks.
+- Composer box: a rounded border around the input with an accent `❯` prompt glyph, selection colors, and a dim `[pasted N lines]` paste indicator chip.
+- Approval cards (`src/permissions.js`): Claude-style rounded card with a dim "approval required" backdrop label, the action summary emphasized, and styled `[Y] allow · [N] deny · [E] edit` key hints.
+- DXN1 diff view (`src/diffview.js`): unified diff renderer with dim hunk headers and line numbers, green-tinted `+` lines and red-tinted `-` lines. File-edit tool outputs (write/edit/apply_patch) route through it when present, with the previous rendering as fallback.
+- First-run onboarding (`src/onboarding.js`): a three-panel welcome — what HHR does, pick a flow (just start or read-only plan), where keys live — rendered once when the `onboarded` setting is absent and persisted on dismiss.
+- Contrast audit (`scripts/contrast-audit.mjs`): computes WCAG ratios for every foreground/background pair in the theme and fails text pairs below 4.5:1.
+- New persisted settings: `onboarded` (boolean, default false) and `theme: 'obsidian'`.
+
+### Changed
+
+- Transcript styling on dark: assistant blocks carry a dim left rule, user blocks an accent glyph, thinking panels are labeled `── thinking ──`, and tool cards are compact and collapsible.
+- Markdown rendering: code blocks on a bordered code panel, accent heading rules, blockquote left rule, dim list markers, and hairline tables.
+- Sidebar, status bar, tabs and palette re-skinned on the new tokens: labeled dividers and a collapse chevron in the sidebar, a violet sparkline, workflow glyphs colored ok/warn/bad, gradient shimmer separators in the status bar, an accent underline for the active tab, and FREE/PAID markers on the new ok/dim colors.
+- Progress and motion polish: a phase-glyph bar prefix, right-aligned ETA, `1.2k`-style token formatting, an accent gradient fill, easing-shaped pulses, shimmer sweeps and tiered spinner cadence — still driven by the single shared animation clock, with the frame-diff renderer untouched.
+- Header, footer and titles: gradient wordmark and underline rule (coral to violet, ANSI 24-bit when the terminal supports it), a refined footer, and per-route titles across views.
+
+## [1.5.0] - 2026-11-07 - Silk
+
+Smoothness, intelligence, and long-running tasks: one shared animation clock, a real progress engine, plan-then-act intelligence, and workflows that survive a restart.
+
+### Added
+
+- Progress engine (`src/progress.js`): a high-quality activity display replaces the old 10-frame braille dot spinner. Wide 40-column gradient bar with a block ramp, crisp spinner, phase label, elapsed time, and live tokens per second when the gateway reports them. Supports determinate and indeterminate modes and has a reduced-motion fallback. Rendering is deterministic per frame, so one scheduler drives every animation.
+- Shared animation scheduler (`src/anim.js`): everything animated subscribes to a single coalesced 80ms frame clock with a global frame counter. Per-widget animation timers are gone; one timer drives the whole application.
+- Workflow engine (`src/workflow.js`): multi-step tasks are decomposed into named steps with `begin`, per-step status updates (`active`, `done`, `failed`), step events, and progress reporting per workflow step.
+- Workflow checkpoints: workflow state is persisted to disk through the session store (async debounced writes) and the most recent active workflow is resumed automatically after a restart.
+- Agent planner (`src/agent-planner.js`): before acting on a multi-step request, the agent asks the model for a compact ordered plan (with tool hints) and shows it as structured plan events. Falls back to a heuristic plan if the model call fails, and replans on tool failure.
+
+### Changed
+
+- Sidebar fully reworked: it now shows session previews, a usage sparkline, the active workflow state, and token totals, with smooth slide and fade animation on updates and a collapse toggle.
+- Render core rewritten as a frame-diff engine: only changed cells and lines are written, the screen is never fully cleared and redrawn, input and render ticks are coalesced, and sidebar and tab updates re-render through the shared scheduler. Dragging, typing, and streaming stay jank-free.
+- Streaming pipeline overhauled: backpressure-safe piping, keepalive, and abort hygiene for zero-lag first token; long streamed answers and quiet model waits keep the UI responsive. Thinking and streaming activity now render through the progress engine.
+- New settings, persisted: `animations` (`on` | `reduced` | `off`), `progressStyle` (`bar` | `spinner` | `auto`), and `workflowAutonomy` (`ask` | `auto`).
+- New shortcuts and registration metadata: toggle progress detail, collapse the sidebar, and pause or resume the active workflow.
+- Status bar professional pass: model, tokens, provider, pool mode, and a live workflow stage segment, driven by the animation scheduler. Session tabs received a polish pass with subtle animation.
+- Silk theme (`THEME_150`): refined palette plus the gradient ramp used by the progress bar blocks.
+- Polish pass across tools, markdown, and palette: tuned parallel tool caps with streamed output and early truncation markers, a markdown render cache keyed by content and width with stronger inline code emphasis, faster skills loading, keystroke-to-render coalescing with paste chunking, approval UX micro-polish, and a non-blocking update check.
