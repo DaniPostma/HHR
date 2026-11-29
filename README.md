@@ -148,7 +148,6 @@ HHR includes **70+ slash commands** and **34 built-in expert skills** (`$skill-n
 ├── include/           # C++20 headers for hhr-studio
 ├── gui/               # Python desktop GUI & native bridge
 ├── hack/ & trade/     # Specialized runtime modules & bridges
-├── rules/             # Built-in rule definitions
 ├── scripts/           # Manifest & build scripts
 └── tests/             # JS test suite & C++ studio tests
 ```

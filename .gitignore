@@ -26,5 +26,6 @@ Thumbs.db
 *.swp
 *.swo
 
-# Local machine symlink
+# Local machine symlink & rules
 HHR-STUDIO
+rules/
