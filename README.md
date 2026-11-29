@@ -15,6 +15,8 @@ Terminal coding agent, multi-provider orchestrator, and native C++20 studio (`hh
 
 Built around a 60fps multi-session TUI, journaled atomic multi-file edits, AST/JSON repair, LSP multiplexing, hybrid BM25 + fuzzy code search, and checkpointed workflows.
 
+> Built this locally over ~3 weeks before pushing it here. Used to have ~60 repos before my old GitHub account got suspended for pushing too many commits — fresh account, back at it, and starting with HHR.
+
 ---
 
 ## Install
