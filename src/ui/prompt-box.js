@@ -29,6 +29,15 @@ const MODE_LABELS = {
   god: '⚡ god',
 };
 
+// ascii-safe mode labels so HHR_ASCII=1 never leaks unicode pause/play/bolt glyphs into the border
+const MODE_LABELS_ASCII = {
+  normal: 'normal',
+  plan: '|| plan',
+  'auto-accept': '>> auto-accept',
+  shell: '! shell',
+  god: '* god',
+};
+
 // resolve active border glyphs honoring HHR_ASCII=1 fallback
 function pickBorderSet(style = 'rounded') {
   if (process.env.HHR_ASCII === '1') return BORDER_PRESETS.ascii;
@@ -133,15 +142,23 @@ function renderPromptRowWithCursor(rowText, cursorCol, textWidth, options = {}) 
     return padRight(clip(clean, budget), budget);
   }
 
-  // compute horizontal window if typed text exceeds textWidth on single-row fallback
+  // compute horizontal window in CELL space (cursorCol is a codepoint index — never compare it to cells)
+  const widths = cps.map(glyphWidth);
+  const totalCols = widths.reduce((a, b) => a + b, 0);
+  const cursorCellPos = widths.slice(0, Math.min(cursorCol, cps.length)).reduce((a, b) => a + b, 0);
   let startCp = 0;
-  if (cursorCol >= budget && cps.length > budget) {
-    startCp = Math.max(0, cursorCol - budget + 1);
+  if (totalCols > budget && cursorCellPos >= budget) {
+    // slide start forward until the cursor cell fits with one spare cell for the end-of-line block
+    let acc = 0;
+    while (startCp < cps.length && cursorCellPos - acc + 1 > budget) {
+      acc += widths[startCp];
+      startCp++;
+    }
   }
   const visibleCps = [];
   let usedCols = 0;
   for (let i = startCp; i < cps.length; i++) {
-    const w = glyphWidth(cps[i]);
+    const w = widths[i];
     if (usedCols + w > budget) break;
     visibleCps.push(cps[i]);
     usedCols += w;
@@ -155,8 +172,15 @@ function renderPromptRowWithCursor(rowText, cursorCol, textWidth, options = {}) 
   if (noColor) {
     if (atEnd) {
       const endCell = blinkOn ? '_' : ' ';
-      const base = visibleCps.join('');
-      return usedCols + 1 <= budget ? padRight(base + endCell, budget) : padRight(base.slice(0, -1) + endCell, budget);
+      if (usedCols + 1 <= budget) return padRight(visibleCps.join('') + endCell, budget);
+      // drop trailing codepoints until the underscore fits — never slice UTF-16 mid-surrogate
+      let trimmed = visibleCps.slice();
+      let cols = usedCols;
+      while (trimmed.length && cols + 1 > budget) {
+        cols -= glyphWidth(trimmed[trimmed.length - 1]);
+        trimmed.pop();
+      }
+      return padRight(trimmed.join('') + endCell, budget);
     }
     return padRight(visibleCps.join(''), budget);
   }
@@ -168,9 +192,14 @@ function renderPromptRowWithCursor(rowText, cursorCol, textWidth, options = {}) 
     if (usedCols + 1 <= budget) {
       return head + cursorCell + ' '.repeat(Math.max(0, budget - usedCols - 1));
     }
-    // if line is completely full, invert the final visible cell instead of overflowing border
-    const trimmedHead = visibleCps.slice(0, Math.max(0, visibleCps.length - 1)).join('');
-    return padRight(trimmedHead + cursorCell, budget);
+    // if line is completely full, drop trailing codepoints until the inverted space fits exactly
+    let trimmed = visibleCps.slice();
+    let cols = usedCols;
+    while (trimmed.length && cols + 1 > budget) {
+      cols -= glyphWidth(trimmed[trimmed.length - 1]);
+      trimmed.pop();
+    }
+    return padRight(trimmed.join('') + cursorCell, budget);
   }
 
   // cursor sits directly over an existing character — ONLY toggle \x1b[7m on that one cell!
@@ -190,9 +219,10 @@ function renderTopBorder(outerWidth, borderSet, borderColor, modeLabel = '', noC
   // reset foreground only (\x1b[39m), never \x1b[0m, so parent canvas background never bleeds to terminal grey
   const paint = (s) => (colorOn ? `${borderColor}${s}\x1b[39m` : s);
 
-  // embed mode badge inside top-right if at least 4 dash cells remain
-  if (modeLabel && inner >= modeLabel.length + 6) {
-    const dashCount = inner - modeLabel.length - 2;
+  // embed mode badge inside top-right if at least 4 dash cells remain (measure cells, not UTF-16 units)
+  const labelCols = visibleWidth(modeLabel);
+  if (modeLabel && inner >= labelCols + 6) {
+    const dashCount = inner - labelCols - 2;
     const dashes = borderSet.h.repeat(dashCount);
     const labelStr = noColor ? ` ${modeLabel} ` : `\x1b[2m ${modeLabel} \x1b[22m`;
     return paint(borderSet.tl + dashes) + labelStr + paint(borderSet.tr);
@@ -205,8 +235,9 @@ function renderBottomBorder(outerWidth, borderSet, borderColor, noColor = false,
   const inner = Math.max(1, outerWidth - 2);
   const colorOn = !noColor && Boolean(borderColor);
   const paint = (s) => (colorOn ? `${borderColor}${s}\x1b[39m` : s);
-  if (tokenLabel && inner >= tokenLabel.length + 6) {
-    const dashLen = inner - tokenLabel.length - 2;
+  const tokenCols = visibleWidth(tokenLabel);
+  if (tokenLabel && inner >= tokenCols + 6) {
+    const dashLen = inner - tokenCols - 2;
     const badge = noColor ? ` ${tokenLabel} ` : `\x1b[2m ${tokenLabel} \x1b[22m`;
     return paint(borderSet.bl + borderSet.h.repeat(dashLen)) + badge + paint(borderSet.br);
   }
@@ -221,7 +252,8 @@ function renderPromptBox(options = {}) {
   const noColor = Boolean(options.noColor || process.env.NO_COLOR);
   const mode = String(options.mode || 'normal');
   const borderColor = noColor ? '' : (MODE_ANSI[mode] || MODE_ANSI.normal);
-  const modeLabel = options.modeLabel !== undefined ? String(options.modeLabel) : (MODE_LABELS[mode] || '');
+  const labelMap = process.env.HHR_ASCII === '1' ? MODE_LABELS_ASCII : MODE_LABELS;
+  const modeLabel = options.modeLabel !== undefined ? String(options.modeLabel) : (labelMap[mode] || '');
   const paintBorder = (s) => (!noColor && borderColor ? `${borderColor}${s}\x1b[39m` : s);
 
   // prompt chevron is '>' (or custom chevron) with 1 trailing space; continuation lines use '  ' (zero inner │!)
@@ -276,7 +308,11 @@ function renderPromptBox(options = {}) {
       );
       if (isCursorRow) {
         cursorScreenRow = lines.length;
-        cursorScreenCol = 2 + chevronWidth + Math.min(textWidth - 1, cursorInfo.colIndex);
+        // convert codepoint column to CELL column so wide glyphs don't drift the hardware cursor
+        const rowCps = Array.from(rows[r].text);
+        const cellCol = rowCps.slice(0, Math.min(cursorInfo.colIndex, rowCps.length))
+          .reduce((a, ch) => a + visibleWidth(ch), 0);
+        cursorScreenCol = 2 + chevronWidth + Math.min(textWidth - 1, cellCol);
       }
     }
 
@@ -314,7 +350,7 @@ function renderPromptBox(options = {}) {
 function renderCursorBlinkDelta({ row1Based, col1Based, charAtCursor = ' ', blinkOn = true, noColor = false }) {
   const r = Math.max(1, Math.floor(Number(row1Based) || 1));
   const c = Math.max(1, Math.floor(Number(col1Based) || 1));
-  const ch = String(charAtCursor || ' ').slice(0, 2) || ' ';
+  const ch = Array.from(String(charAtCursor || ' '))[0] || ' ';
   let cell;
   if (noColor) {
     cell = blinkOn && ch === ' ' ? '_' : ch;
@@ -347,8 +383,11 @@ function renderSlashPopup({ width = 80, query = '/', commands = [], selection = 
   const paintBorder = (s) => (offColor ? s : `\x1b[38;5;240m${s}\x1b[39m`);
 
   const out = [];
-  const hdr = ' Commands (↑/↓ · Tab · Enter) ';
-  const dashes = Math.max(1, outer - 2 - hdr.length);
+  const arrows = process.env.HHR_ASCII === '1' ? '^/v' : '↑/↓';
+  const countTag = matches.length > limit ? ` ${start + 1}-${start + limit}/${matches.length}` : '';
+  const hdr = ` Commands (${arrows} · Tab · Enter)${countTag} `;
+  const hdrCols = visibleWidth(hdr);
+  const dashes = Math.max(1, outer - 2 - hdrCols);
   out.push(paintBorder(`${borderSet.tl}${borderSet.h}`) + (offColor ? hdr : `\x1b[2m${hdr}\x1b[22m`) + paintBorder(`${borderSet.h.repeat(Math.max(0, dashes - 1))}${borderSet.tr}`));
 
   for (let i = 0; i < limit; i++) {
@@ -357,7 +396,9 @@ function renderSlashPopup({ width = 80, query = '/', commands = [], selection = 
     const cmd = Array.isArray(item) ? String(item[0] || '') : String((item && item.command) || '');
     const desc = Array.isArray(item) ? String(item[1] || '') : String((item && item.description) || '');
     const isSel = idx === sel;
-    const rowPlain = `${isSel ? '>' : ' '} ${cmd.padEnd(14, ' ')} ${desc}`;
+    const cmdCell = clip(cmd, 14);
+    const cmdPadded = cmdCell + ' '.repeat(Math.max(0, 14 - visibleWidth(cmdCell)));
+    const rowPlain = `${isSel ? '>' : ' '} ${cmdPadded} ${desc}`;
     const fitted = padRight(clip(rowPlain, inner), inner);
     const body = offColor ? fitted : (isSel ? `\x1b[48;5;237;1;38;5;255m${fitted}\x1b[49;22;39m` : `\x1b[2m${fitted}\x1b[22m`);
     out.push(`${paintBorder(borderSet.v)} ${body} ${paintBorder(borderSet.v)}`);

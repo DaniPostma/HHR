@@ -5,19 +5,10 @@
 const os = require('node:os');
 const path = require('node:path');
 const { visibleWidth, stripAnsi, clip, padRight } = require('../ansi');
-let theme = null;
-try { theme = require('../theme'); } catch (_) {}
-
-function paintSurface(text) {
-  if (process.env.NO_COLOR) return text;
-  if (theme && theme.colors && typeof theme.colors.surface === 'function') return theme.colors.surface(text);
-  return text;
-}
-
 // border glyph presets — rounded default, ascii when HHR_ASCII=1
 const BORDER_SETS = {
-  rounded: { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│', bar: '┃', thumb: '┃' },
-  ascii: { tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|', bar: '#', thumb: '#' },
+  rounded: { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│', bar: '┃', thumb: '┃', mark: '▎', up: '↑', down: '↓' },
+  ascii: { tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|', bar: '#', thumb: '#', mark: '|', up: '^', down: 'v' },
 };
 
 // fg/attr-only ANSI wrappers — never emit \x1b[0m or surface bg leaks to terminal grey
@@ -106,16 +97,17 @@ function formatTokenBarRow(usedTokens, limitTokens, innerWidth) {
   const label = `${pct}% · ${formatCompactTokens(used)}/${formatCompactTokens(limit)}`;
   const ascii = process.env.HHR_ASCII === '1';
 
-  // drop bar before dropping numbers on narrow columns
+  // color thresholds: <60% violet, 60-85% warn, >=85% bad
+  const fillPainter = ratio >= 0.85 ? paint.bad : ratio >= 0.6 ? paint.warn : paint.violet;
+
+  // drop bar before dropping numbers on narrow columns — keep pct colored as fallback signal
   const barBudget = innerWidth - visibleWidth(label) - 1;
-  if (barBudget < 4) return clip(label, innerWidth);
+  if (barBudget < 4) return fillPainter(clip(label, innerWidth));
 
   const filled = Math.round(ratio * barBudget);
   const empty = Math.max(0, barBudget - filled);
   const fillChar = ascii ? '#' : '█';
   const emptyChar = ascii ? '-' : '░';
-  // color thresholds: <60% violet, 60-85% warn, >=85% bad
-  const fillPainter = ratio >= 0.85 ? paint.bad : ratio >= 0.6 ? paint.warn : paint.violet;
   return `${fillPainter(fillChar.repeat(filled))}${paint.dim(emptyChar.repeat(empty))} ${paint.dim(label)}`;
 }
 
@@ -161,28 +153,27 @@ function buildFieldRow(glyph, glyphPainter, label, value, valuePainter, innerWid
 // build top border with [Ctrl+B] + optional ↑ scroll hint when scrolled down
 function buildTopBorder(outer, borderSet, canScrollUp) {
   const innerSpan = Math.max(4, outer - 2);
-  const hint = canScrollUp ? '↑ [Ctrl+B]' : '[Ctrl+B]';
+  const hint = canScrollUp ? `${borderSet.up} [Ctrl+B]` : '[Ctrl+B]';
   if (innerSpan >= hint.length + 6) {
     const dashLen = innerSpan - hint.length - 2;
     return paint.border(borderSet.tl + borderSet.h.repeat(dashLen) + ' ')
-      + (canScrollUp ? paint.accent('↑ ') + paint.dim('[Ctrl+B]') : paint.dim('[Ctrl+B]'))
+      + (canScrollUp ? paint.accent(`${borderSet.up} `) + paint.dim('[Ctrl+B]') : paint.dim('[Ctrl+B]'))
       + paint.border(' ' + borderSet.tr);
   }
   return paint.border(borderSet.tl + borderSet.h.repeat(innerSpan) + borderSet.tr);
 }
 
-// build bottom border with solid surface bg and optional ↓ scroll indicator
+// build bottom border with optional down-scroll indicator (ascii-safe via borderSet.down)
 function buildBottomBorder(outer, borderSet, canScrollDown) {
   const innerSpan = Math.max(4, outer - 2);
-  const hint = canScrollDown ? '↓ scroll' : '';
+  const hint = canScrollDown ? `${borderSet.down} scroll` : '';
   if (hint && innerSpan >= hint.length + 6) {
     const dashLen = innerSpan - hint.length - 2;
-    const row = paint.border(borderSet.bl + borderSet.h.repeat(dashLen) + ' ')
+    return paint.border(borderSet.bl + borderSet.h.repeat(dashLen) + ' ')
       + paint.accent(hint)
       + paint.border(' ' + borderSet.br);
-    return paintSurface(row);
   }
-  return paintSurface(paint.border(borderSet.bl + borderSet.h.repeat(innerSpan) + borderSet.br));
+  return paint.border(borderSet.bl + borderSet.h.repeat(innerSpan) + borderSet.br);
 }
 
 // build full scrollable telemetry rows and slice to viewport with right-rail scrollbar
@@ -193,14 +184,16 @@ function renderSidebar(width, options = {}) {
   const collapsed = Boolean(options.collapsed);
   const nowMs = Date.now();
 
-  // collapsed 4-cell rail mode
+  // collapsed rail mode — honors requested width (min 4 cells) instead of full panel width
   if (collapsed) {
+    const reqW = Math.floor(Number(width));
+    const railWidth = Math.max(4, Number.isFinite(reqW) && reqW > 0 ? reqW : 4);
     const initial = Array.from(cleanText(options.sessionTitle || 'H'))[0] || 'H';
     const rail = [
-      padRight(paint.border(borderSet.v), outer),
-      padRight(paint.accent(ascii ? '>' : '▸'), outer),
-      padRight(paint.bold(paint.accent(initial.toUpperCase())), outer),
-      padRight(paint.border(borderSet.v), outer),
+      padRight(paint.border(borderSet.v), railWidth),
+      padRight(paint.accent(ascii ? '>' : '▸'), railWidth),
+      padRight(paint.bold(paint.accent(initial.toUpperCase())), railWidth),
+      padRight(paint.border(borderSet.v), railWidth),
     ];
     rail.lines = rail;
     rail.maxScroll = 0;
@@ -216,7 +209,7 @@ function renderSidebar(width, options = {}) {
   contentRows.push(buildSectionHeader('SESSION', innerWidth, borderSet));
   const titleLines = wrapPlainLines(options.sessionTitle || 'New session', Math.max(1, innerWidth - 2));
   for (const tl of (titleLines.length ? titleLines.slice(0, 2) : ['New session'])) {
-    contentRows.push(`${paint.accent('▎')} ${paint.bold(paint.fg(tl))}`);
+    contentRows.push(`${paint.accent(borderSet.mark)} ${paint.bold(paint.fg(tl))}`);
   }
   const msgCount = Math.max(0, Math.floor(Number(options.messageCount) || 0));
   const msgBreak = options.messageBreakdown && typeof options.messageBreakdown === 'object'
@@ -236,9 +229,8 @@ function renderSidebar(width, options = {}) {
   const providerName = cleanText(options.provider || (Array.isArray(options.gateways) ? options.gateways[0] : '') || 'Kilo Code');
   const tpsValid = Number.isFinite(Number(usage.tokensPerSec)) && Number(usage.tokensPerSec) > 0;
   const tpsText = tpsValid ? `${Number(usage.tokensPerSec).toFixed(1)} t/s` : 'idle';
-  const ttftMs = Number.isFinite(Number(usage.ttftMs || options.ttftMs)) && Number(usage.ttftMs || options.ttftMs) > 0
-    ? `${Math.round(Number(usage.ttftMs || options.ttftMs))}ms`
-    : '—';
+  const ttftRaw = Number(usage.ttftMs != null ? usage.ttftMs : options.ttftMs);
+  const ttftMs = Number.isFinite(ttftRaw) && ttftRaw > 0 ? `${Math.round(ttftRaw)}ms` : '—';
   const gwStatus = options.thinking ? 'active' : 'ready';
   const accessMode = cleanText(options.permissionMode || 'auto');
 
@@ -255,7 +247,9 @@ function renderSidebar(width, options = {}) {
   const cacheReadTok = Math.max(0, Number(usage.cacheReadTokens) || 0);
   const cacheWriteTok = Math.max(0, Number(usage.cacheWriteTokens) || 0);
   const cacheHitPct = inTok > 0 ? Math.min(100, Math.round((cacheReadTok / inTok) * 100)) : 0;
-  const estCost = Number.isFinite(Number(usage.costUsd)) ? `$${Number(usage.costUsd).toFixed(3)}` : '$0.000';
+  const costNum = Number(usage.costUsd);
+  const hasCost = Number.isFinite(costNum) && costNum > 0;
+  const estCost = Number.isFinite(costNum) ? `$${costNum.toFixed(3)}` : '$0.000';
   const contextLimit = Math.max(1024, Number(usage.contextLimit || options.contextLimit) || 128000);
   // prefer latest-round contextTokens for window bar so multi-round sessions don't show cumulative 100%
   const contextTok = Number.isFinite(Number(usage.contextTokens)) && Number(usage.contextTokens) > 0
@@ -265,7 +259,7 @@ function renderSidebar(width, options = {}) {
   contentRows.push(buildSectionHeader('TOKENS & CACHE', innerWidth, borderSet));
   contentRows.push(buildFieldRow('▸', paint.fg, 'In / Out', `${formatCompactTokens(inTok)} / ${formatCompactTokens(outTok)}`, paint.fg, innerWidth));
   contentRows.push(buildFieldRow('▸', cacheReadTok > 0 ? paint.ok : paint.dim, 'Cache R/W', `${formatCompactTokens(cacheReadTok)} (${cacheHitPct}%) / ${formatCompactTokens(cacheWriteTok)}`, paint.dim, innerWidth));
-  contentRows.push(buildFieldRow('▸', paint.ok, 'Cost', `${estCost} (free route)`, paint.ok, innerWidth));
+  contentRows.push(buildFieldRow('▸', hasCost ? paint.warn : paint.ok, 'Cost', hasCost ? estCost : `${estCost} (free route)`, hasCost ? paint.warn : paint.ok, innerWidth));
   contentRows.push(formatTokenBarRow(contextTok, contextLimit, innerWidth));
   contentRows.push('');
 
@@ -283,11 +277,14 @@ function renderSidebar(width, options = {}) {
     const nextIdx = activeIdx >= 0 ? activeIdx : wf.steps.findIndex((s) => s && s.status !== 'done' && s.status !== 'skipped');
     const pausedWf = Boolean(options.workflowPaused || wf.paused || wf.status === 'paused');
     const pct = totalSteps ? Math.round((doneSteps / totalSteps) * 100) : 0;
-    const fillCount = Math.round((pct / 100) * 6);
-    const miniBar = `${paint.ok('█'.repeat(fillCount))}${paint.dim('░'.repeat(Math.max(0, 6 - fillCount)))}`;
-    const statusGlyph = failedSteps > 0 ? paint.bad('✗') : pausedWf ? paint.warn('⏸') : (doneSteps === totalSteps ? paint.ok('✓') : paint.accent('●'));
+    // mini-bar shrinks on narrow panels instead of overflowing; ascii-safe glyphs
+    const barCells = innerWidth >= 20 ? 6 : innerWidth >= 14 ? 4 : 2;
+    const fillCount = Math.round((pct / 100) * barCells);
+    const miniBar = `${paint.ok((ascii ? '#' : '█').repeat(fillCount))}${paint.dim((ascii ? '-' : '░').repeat(Math.max(0, barCells - fillCount)))}`;
+    const statusGlyph = failedSteps > 0 ? paint.bad('✗') : pausedWf ? paint.warn(ascii ? '=' : '⏸') : (doneSteps === totalSteps ? paint.ok('✓') : paint.accent('●'));
     const statusLabel = pausedWf ? `Paused · ${doneSteps}/${totalSteps}` : `${doneSteps}/${totalSteps} (${pct}%)`;
-    contentRows.push(`${statusGlyph} ${miniBar} ${clip(statusLabel, Math.max(1, innerWidth - 9))}`);
+    const statusPrefix = `${statusGlyph} ${miniBar} `;
+    contentRows.push(statusPrefix + clip(statusLabel, Math.max(1, innerWidth - visibleWidth(statusPrefix))));
     // Window 2 steps around the current active/pending step instead of locking to steps 1-2.
     const focus = nextIdx >= 0 ? nextIdx : Math.max(0, totalSteps - 1);
     const winStart = totalSteps <= 2 ? 0 : Math.min(Math.max(0, focus - 1), totalSteps - 2);
@@ -298,7 +295,7 @@ function renderSidebar(width, options = {}) {
       const g = (st === 'done' || st === 'completed' || st === 'verified') ? paint.ok('✓')
         : (st === 'failed' || st === 'error') ? paint.bad('✗')
         : (st === 'active' || st === 'running') ? paint.accent('●')
-        : st === 'skipped' ? paint.dim('↷')
+        : st === 'skipped' ? paint.dim(ascii ? '>' : '↷')
         : paint.dim('○');
       contentRows.push(`${g} ${clip(sTitle, Math.max(1, innerWidth - 2))}`);
     }
@@ -312,8 +309,12 @@ function renderSidebar(width, options = {}) {
   const lastToolDisplay = lastToolName ? `${lastToolName} · ${lastToolMs}` : lastToolMs;
   contentRows.push(buildSectionHeader('ACTIVE TOOLS & FILES', innerWidth, borderSet));
   contentRows.push(buildFieldRow('▸', paint.accent, 'Modified', modFiles.length ? `${modFiles.length} file(s)` : '0 files', paint.fg, innerWidth));
-  for (const mf of modFiles.slice(0, 4)) {
-    contentRows.push(paint.dim(`  · ${clip(cleanText(path.basename(mf)), Math.max(1, innerWidth - 4))}`));
+  const shownFiles = modFiles.length > 4 ? 3 : 4;
+  for (const mf of modFiles.slice(0, shownFiles)) {
+    contentRows.push(paint.dim(`  · ${clip(cleanText(path.basename(String(mf))), Math.max(1, innerWidth - 4))}`));
+  }
+  if (modFiles.length > 4) {
+    contentRows.push(paint.dim(clip(`  · +${modFiles.length - shownFiles} more`, innerWidth)));
   }
   contentRows.push(buildFieldRow('▸', lastToolName ? paint.ok : paint.dim, 'Last tool', lastToolDisplay, lastToolName ? paint.fg : paint.dim, innerWidth));
   contentRows.push('');
@@ -326,8 +327,9 @@ function renderSidebar(width, options = {}) {
   const cwdLabel = formatShortCwd(options.cwd || process.cwd());
   const hhrVer = cleanText(options.hhrVersion || '3.2.0');
   const memUsage = process.memoryUsage();
-  const rssMb = Math.round(memUsage.rss / (1024 * 1024));
-  const heapUsedMb = Math.round(memUsage.heapUsed / (1024 * 1024));
+  const fmtMb = (bytes) => Math.round(bytes / (1024 * 1024)).toLocaleString('en-US');
+  const rssMb = fmtMb(memUsage.rss);
+  const heapUsedMb = fmtMb(memUsage.heapUsed);
   const thinkingLevel = cleanText(options.thinkingLevel || 'hyper');
 
   contentRows.push(buildSectionHeader('WORKSPACE & SYSTEM', innerWidth, borderSet));
@@ -349,7 +351,7 @@ function renderSidebar(width, options = {}) {
 
   // compute proportional scrollbar thumb geometry when content overflows viewport
   const scrollable = maxScroll > 0;
-  const thumbSize = scrollable ? Math.max(1, Math.round((viewportRows / contentHeight) * viewportRows)) : 0;
+  const thumbSize = scrollable ? Math.min(viewportRows - 1, Math.max(1, Math.round((viewportRows / contentHeight) * viewportRows))) : 0;
   const thumbStart = scrollable ? Math.round((scrollOffset / maxScroll) * Math.max(0, viewportRows - thumbSize)) : 0;
 
   const lines = [];

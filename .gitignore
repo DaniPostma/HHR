@@ -25,7 +25,7 @@ compile_commands.json
 Thumbs.db
 *.swp
 *.swo
-
+*.bak
 # Local machine symlink & rules
 HHR-STUDIO
 rules/
