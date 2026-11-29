@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=waving&color=0:0d1117,45:1f1615,100:d97757&height=210&section=header&text=HHR&fontSize=72&fontColor=f8fafc&fontAlignY=38&desc=Hyper-Horizon%20Reasoning%20%E2%80%A2%20Terminal%20AI%20%26%20Native%20Studio&descSize=17&descAlignY=63&descColor=eb9f7f" width="100%" />
+<img src="./assets/banner.svg" alt="HHR — Hyper-Horizon Reasoning" width="100%" />
 
 <br />
 
