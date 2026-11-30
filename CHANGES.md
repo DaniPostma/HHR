@@ -9,6 +9,7 @@
 - **Section 6**: Added `scripts/manifest.js`, updated `package.json` `lint`, `test`, and `manifest` scripts.
 - **Section 7**: Added immediate first-frame paint with `HHR_DEBUG=1` timing, `src/ui/loader.js` (determinate bar, indeterminate sweep, braille spinner, `NO_COLOR`/`HHR_ASCII=1` support), and `tools/gen-frames.js`.
 - **Section 8**: Added `tests/run-tests.js` covering CLI version, view renderers, loader components, frame-diff, and boot-order.
+- **Section 9**: Redesigned tool-call workflow execution to resolve and run tasks accurately in a single command without multi-attempt discovery failures.
 
 ## Deferred / Notes
 - `hhr-ai` package name in `package.json` was kept as-is per instructions (noting npm package is no longer published).
