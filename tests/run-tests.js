@@ -635,7 +635,7 @@ const { executeTool } = require('../src/tools');
   const wfSidebar = renderUiSidebar(30, {
     height: 36,
     workflow: sampleWf,
-    hhrVersion: '4.0.0',
+    hhrVersion: '3.5.2',
   });
   const wfSidebarPlain = wfSidebar.map((l) => stripAnsi(l)).join('\n');
   assert.ok(wfSidebarPlain.includes('2/4 (50%)'), 'sidebar workflow should show live count & pct');

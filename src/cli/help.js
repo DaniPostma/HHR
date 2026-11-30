@@ -7,9 +7,9 @@ const { stripAnsi, visibleWidth } = require('../ansi');
 function readCliVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'package.json'), 'utf8'));
-    return pkg && pkg.version ? String(pkg.version) : '4.0.0';
+    return pkg && pkg.version ? String(pkg.version) : '3.5.2';
   } catch (_) {
-    return '4.0.0';
+    return '3.5.2';
   }
 }
 

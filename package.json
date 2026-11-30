@@ -1,6 +1,6 @@
 {
   "name": "hhr-ai",
-  "version": "4.0.0",
+  "version": "3.5.2",
   "description": "hhr-ai \u2014 Hyper-Horizon Reasoning terminal coding assistant with multi-session TUI, live workflow orchestration, AST repair, LSP multiplexing, bytecode VM verification, hybrid BM25/fuzzy search, and adaptive multi-provider routing.",
   "main": "src/index.js",
   "bin": {

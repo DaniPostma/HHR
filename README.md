@@ -4,7 +4,7 @@
 
 <br />
 
-![Version](https://img.shields.io/badge/v4.0.0-38bdf8?style=flat-square)
+![Version](https://img.shields.io/badge/v3.5.2-38bdf8?style=flat-square)
 ![Node](https://img.shields.io/badge/Node-%3E%3D18-339933?style=flat-square&logo=nodedotjs&logoColor=white)
 ![C++20](https://img.shields.io/badge/C%2B%2B20-hhr--studio-00599C?style=flat-square&logo=cplusplus&logoColor=white)
 ![OS](https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-111827?style=flat-square)

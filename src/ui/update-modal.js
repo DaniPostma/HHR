@@ -165,7 +165,7 @@ function renderUpdateModalOverlay(termW, termH, bgRows = [], state = {}) {
   const topDashes = Math.max(1, boxW - 2 - visibleWidth(badge));
   const topLine = `${surfaceBg}${goldBorder}${b.tl}${b.h}${goldBold}${badge}${resetAttr}${amberBorder}${b.h.repeat(Math.max(0, topDashes - 1))}${b.tr}${reset}`;
 
-  const curVer = String(state.currentVersion || '4.0.0').replace(/^v/i, '');
+  const curVer = String(state.currentVersion || '3.5.2').replace(/^v/i, '');
   const nextVer = String(state.nextVersion || 'latest').replace(/^v/i, '');
   const commitTag = state.commitHash ? ` (${state.commitHash})` : '';
   const delta = state.delta && typeof state.delta === 'object' ? state.delta : null;
