@@ -330,6 +330,7 @@ function runUsage() {
     description: 'Run one autonomous agent turn headlessly and exit with evidence status.',
     options: [
       ['--json', 'Stream structured JSONL events (plan/task/tool/verify/evidence/done)'],
+      ['--verbose', 'Print detailed raw event stream lines to stderr'],
       ['--cwd <dir>', 'Working directory for the run'],
       ['--provider <id>', 'Provider id (kilocode, anthropic, openai, gemini, ollama, custom…)'],
       ['--model <id>', 'Model id (default: HHR_MODEL / saved settings)'],
@@ -345,14 +346,15 @@ function runUsage() {
 
 function crawlUsage() {
   return formatCommandUsage({
-    usage: 'hhr --crawl <url-or-query> [options]',
-    description: 'Crawl multiple pages, compile structured findings, and archive reports.',
+    usage: 'hhr --crawl [url-or-query] [options]',
+    description: 'Crawl pages in interactive GTK4/WebKitGTK6 GUI (default on desktop) or headless CLI.',
     options: [
-      ['--gui', 'Launch interactive GTK4 crawler workbench'],
+      ['--gui', 'Launch interactive GTK4 crawler workbench (default with display)'],
+      ['--headless, --no-gui', 'Run crawl in terminal without opening GTK4 window'],
       ['--max-pages <n>', 'Maximum pages to fetch (default: 6)'],
       ['--depth <n>', 'Maximum crawl link depth (default: 1)'],
       ['--same-origin', 'Restrict crawled links to seed origin'],
-      ['--json', 'Emit JSON crawl report'],
+      ['--json', 'Emit JSON crawl report (implies headless)'],
       ['--dry-run', 'Resolve seeds without fetching pages'],
       ['-h, --help', 'Show this help'],
     ],

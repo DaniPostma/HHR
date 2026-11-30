@@ -24,6 +24,14 @@ async function runCliAndDevtoolsTests() {
   assert.strictEqual(unknownRes.status, 1);
   assert.ok((unknownRes.stderr || '').includes('unknown command or option'));
 
+  const typoRes = spawnSync('node', [binPath, 'doctr'], { cwd: tuiRoot, encoding: 'utf8' });
+  assert.strictEqual(typoRes.status, 1);
+  assert.ok((typoRes.stderr || '').includes('Did you mean') && typoRes.stderr.includes('hhr doctor'));
+
+  const promptLikeRes = spawnSync('node', [binPath, 'meow'], { cwd: tuiRoot, encoding: 'utf8' });
+  assert.strictEqual(promptLikeRes.status, 1);
+  assert.ok((promptLikeRes.stderr || '').includes('hhr run "meow"'));
+
   const skillsJson = JSON.parse(execFileSync('node', [binPath, 'skills', '--json'], { cwd: tuiRoot, encoding: 'utf8' }));
   assert.strictEqual(skillsJson.ok, true);
   assert.ok(Array.isArray(skillsJson.skills) && skillsJson.skills.length >= 25);
@@ -94,6 +102,33 @@ async function runCliAndDevtoolsTests() {
   assert.strictEqual(pres.safeExportFileName('///'), 'session');
   const skills = require('../../src/builtin-skills');
   assert.ok(skills.listBuiltinSkills().length >= 25 && Boolean(skills.getBuiltinSkill('typescript')));
+
+  // 6. Hyper-Horizon CLI run presenter & markdown formatter
+  const { formatCliAnswer } = require('../../src/cli/format-output');
+  const { createInteractiveRunPresenter } = require('../../src/cli/cmd-run');
+  const fakeTtyOut = { isTTY: true, write() {} };
+  const fakeLines = [];
+  const fakeTtyErr = { isTTY: true, write: (s) => fakeLines.push(String(s)) };
+  const prevTerm = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  try {
+    const styledAns = formatCliAnswer('# Title\n- item `code`\n```js\nconst x = 1;\n```', fakeTtyOut);
+    assert.ok(styledAns.includes('╭─') && styledAns.includes('╰─') && styledAns.includes('\x1b['), 'CLI answer should format headings, lists, and code blocks');
+    assert.strictEqual(formatCliAnswer('plain', { isTTY: false }), 'plain');
+
+    const qaPresenter = createInteractiveRunPresenter(fakeTtyErr);
+    qaPresenter.onEvent({ type: 'task', status: 'start', task: 'hello', cwd: os.homedir() });
+    qaPresenter.onEvent({ type: 'verify', status: 'unverified', verified: false });
+    qaPresenter.onEvent({ type: 'evidence', mutations: [], checks: [], verified: false });
+    qaPresenter.onEvent({ type: 'done', ok: true, durationMs: 3200 });
+    qaPresenter.finish({ ok: true, durationMs: 3200, answer: 'Hello!', evidence: { mutations: [], checks: [], verified: false } });
+    const joinedQa = fakeLines.join('');
+    assert.ok(!joinedQa.includes('[verify]') && !joinedQa.includes('[evidence]'), 'Q&A presenter must suppress raw debug spam');
+    assert.ok(joinedQa.includes('✔') && joinedQa.includes('3.2s'));
+  } finally {
+    if (prevTerm === undefined) delete process.env.TERM;
+    else process.env.TERM = prevTerm;
+  }
 
   return { ok: true };
 }

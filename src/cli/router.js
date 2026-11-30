@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { printMainUsage } = require('./help');
+const { formatCliError, suggestClosestToken } = require('./format-output');
 const { runGuiLaunch } = require('./launch-gui');
 const { runHackLaunch } = require('./launch-hack');
 const { runBugswatterCli } = require('./cmd-bugswatter');
@@ -31,6 +32,13 @@ const { runStudioLaunch } = require('./launch-studio');
 const { runAddAiCli } = require('./cmd-add-ai');
 
 const TUI_BOOT_FLAGS = new Set(['--god', '--tui']);
+const KNOWN_CLI_TOKENS = [
+  '--gui', '--hack', '--studio', '--crawl', '--forge', '--swarm', '--trade', '--add-ai',
+  '--add-ai-tui', '--add-ai-gui', '--update', '--check-update', '--version', '--help',
+  'run', 'providers', 'skills', 'sessions', 'search', 'audit', 'bugswatter', 'todos',
+  'budget', 'licenses', 'dead-exports', 'setup-shell', 'doctor', 'diag', 'index', 'help', 'version',
+  'gui', 'hack', 'studio', 'crawl', 'forge', 'swarm', 'trade', 'update',
+];
 
 function dispatchCli(args, repoRoot) {
   if (args.includes('--version') || args.includes('-v') || args[0] === 'version') {
@@ -49,7 +57,7 @@ function dispatchCli(args, repoRoot) {
     updater.runCliUpdate({ checkOnly: args.includes('--check-update') })
       .then((res) => process.exit(res && res.ok ? 0 : 1))
       .catch((err) => {
-        console.error(`hhr: update failed: ${(err && err.message) || err}`);
+        console.error(formatCliError(`update failed: ${(err && err.message) || err}`));
         process.exit(1);
       });
     return true;
@@ -117,8 +125,17 @@ function dispatchCli(args, repoRoot) {
     case 'run': runCommand(args.slice(1)); return true;
     default: {
       if (args.length > 0 && !TUI_BOOT_FLAGS.has(args[0]) && (args[0].startsWith('-') || !fs.existsSync(args[0]))) {
-        console.error(`hhr: unknown command or option "${args[0]}"`);
-        console.error('Run "hhr help" or "hhr --help" for usage.');
+        const token = args[0];
+        const suggestion = suggestClosestToken(token, KNOWN_CLI_TOKENS);
+        const hints = [];
+        if (suggestion) {
+          hints.push(`Did you mean \`hhr ${suggestion}\`?`);
+        } else if (!token.startsWith('-')) {
+          const fullPrompt = args.join(' ').replace(/"/g, '\\"');
+          hints.push(`To send a headless prompt, use \`hhr run "${fullPrompt}"\``);
+        }
+        hints.push('Run `hhr --help` or `hhr help` for all commands and options.');
+        console.error(formatCliError(`unknown command or option "${token}"`, { hints }));
         process.exit(1);
       }
       return false;

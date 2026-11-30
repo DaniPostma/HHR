@@ -42,6 +42,8 @@ bool load_native_syms(NativeSyms& s, std::string& err) {
 
   ok &= resolve_sym(s.lib_webkit, "webkit_web_view_new", s.webkit_web_view_new);
   ok &= resolve_sym(s.lib_webkit, "webkit_web_view_load_html", s.webkit_web_view_load_html);
+  ok &= resolve_sym(s.lib_webkit, "webkit_web_view_load_uri", s.webkit_web_view_load_uri);
+  resolve_sym(s.lib_webkit, "webkit_web_view_get_uri", s.webkit_web_view_get_uri);
   ok &= resolve_sym(s.lib_webkit, "webkit_web_view_evaluate_javascript", s.webkit_web_view_evaluate_javascript);
   ok &= resolve_sym(s.lib_webkit, "webkit_web_view_get_user_content_manager", s.webkit_web_view_get_user_content_manager);
   resolve_sym(s.lib_webkit, "webkit_web_view_get_settings", s.webkit_web_view_get_settings);

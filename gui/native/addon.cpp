@@ -95,6 +95,28 @@ napi_value fn_eval_js(napi_env env, napi_callback_info info) {
   return out;
 }
 
+napi_value fn_load_uri(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1] = {nullptr};
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  bool ok = argc >= 1 && hhr_gui::load_gtk_uri(hhr_gui::read_str_value(env, argv[0]));
+  napi_value out = nullptr;
+  napi_get_boolean(env, ok, &out);
+  return out;
+}
+
+napi_value fn_load_html(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2] = {nullptr, nullptr};
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  std::string html = argc >= 1 ? hhr_gui::read_str_value(env, argv[0]) : "";
+  std::string base_uri = argc >= 2 ? hhr_gui::read_str_value(env, argv[1], "https://hhr.local/") : "https://hhr.local/";
+  bool ok = argc >= 1 && hhr_gui::load_gtk_html(html, base_uri);
+  napi_value out = nullptr;
+  napi_get_boolean(env, ok, &out);
+  return out;
+}
+
 napi_value fn_set_theme(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1] = {nullptr};
@@ -183,6 +205,8 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   bind("probe", fn_probe);
   bind("launch", fn_launch);
   bind("evalJs", fn_eval_js);
+  bind("loadUri", fn_load_uri);
+  bind("loadHtml", fn_load_html);
   bind("setTheme", fn_set_theme);
   bind("close", fn_close);
   bind("renderHtml", fn_render_html);

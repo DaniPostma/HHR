@@ -77,7 +77,27 @@ async function runCrawlTests() {
     new Function(mScript[1]);
     assert.ok(reportHtml.includes('id="qaForm"') && reportHtml.includes('Copy Markdown'));
 
-    // 5. CLI --crawl --gui --selftest check
+    // 5. CLI --crawl --gui --selftest + default GUI behavior + native bindings
+    const { buildLauncherHtml } = require('../../src/cli/cmd-crawl');
+    assert.ok(buildLauncherHtml().includes('crawl_start_target'));
+
+    const prevDisplay = process.env.DISPLAY;
+    process.env.DISPLAY = ':99';
+    try {
+      assert.strictEqual(parseCrawlArgs(['--crawl', 'rust']).gui, true, 'desktop crawl defaults to GUI');
+      assert.strictEqual(parseCrawlArgs(['--crawl', '--headless', 'rust']).gui, false);
+      assert.strictEqual(parseCrawlArgs(['--crawl', '--no-gui', 'rust']).gui, false);
+      assert.strictEqual(parseCrawlArgs(['--crawl', '--json', 'rust']).gui, false);
+    } finally {
+      if (prevDisplay === undefined) delete process.env.DISPLAY;
+      else process.env.DISPLAY = prevDisplay;
+    }
+
+    const nativeHost = require('../../gui/native/native-host');
+    const addon = nativeHost.loadAddon();
+    assert.strictEqual(typeof addon.loadUri, 'function', 'native GUI addon must export loadUri');
+    assert.strictEqual(typeof addon.loadHtml, 'function', 'native GUI addon must export loadHtml');
+
     const selftest = JSON.parse(execFileSync('node', [binPath, '--crawl', '--gui', 'quantum computing', '--selftest'], { cwd: tuiRoot, encoding: 'utf8' }));
     assert.strictEqual(selftest.ok, true);
   } finally {

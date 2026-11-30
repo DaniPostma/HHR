@@ -22,6 +22,8 @@ using GdkDisplayDefaultFn = void* (*)();
 
 using WebKitNewFn = void* (*)();
 using WebKitLoadHtmlFn = void (*)(void* view, const char* content, const char* base_uri);
+using WebKitLoadUriFn = void (*)(void* view, const char* uri);
+using WebKitGetUriFn = const char* (*)(void* view);
 using WebKitEvalJsFn = void (*)(
     void* view, const char* script, long len, const char* world, const char* source, void* cancel, void* cb, void* data);
 using WebKitGetUcmFn = void* (*)(void* view);
@@ -61,6 +63,8 @@ struct NativeSyms {
 
   WebKitNewFn webkit_web_view_new = nullptr;
   WebKitLoadHtmlFn webkit_web_view_load_html = nullptr;
+  WebKitLoadUriFn webkit_web_view_load_uri = nullptr;
+  WebKitGetUriFn webkit_web_view_get_uri = nullptr;
   WebKitEvalJsFn webkit_web_view_evaluate_javascript = nullptr;
   WebKitGetUcmFn webkit_web_view_get_user_content_manager = nullptr;
   WebKitGetSettingsFn webkit_web_view_get_settings = nullptr;

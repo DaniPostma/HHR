@@ -24,6 +24,8 @@ bool launch_gtk(
     std::string& err_out);
 
 bool eval_gtk_js(const std::string& script);
+bool load_gtk_uri(const std::string& uri);
+bool load_gtk_html(const std::string& html, const std::string& base_uri = "https://hhr.local/");
 void set_gtk_theme(const std::string& theme);
 void close_gtk();
 bool is_gtk_running();

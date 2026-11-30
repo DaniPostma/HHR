@@ -44,6 +44,40 @@ void on_script_message(void* /*ucm*/, void* jsc_value, void* /*user_data*/) {
   }
 }
 
+std::string json_escape_str(const char* raw) {
+  if (!raw) return "";
+  std::string out;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p; ++p) {
+    unsigned char ch = *p;
+    if (ch == '"' || ch == '\\') {
+      out.push_back('\\');
+      out.push_back(static_cast<char>(ch));
+    } else if (ch == '\n') {
+      out += "\\n";
+    } else if (ch == '\r') {
+      out += "\\r";
+    } else if (ch == '\t') {
+      out += "\\t";
+    } else if (ch >= 0x20) {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  return out;
+}
+
+void on_load_changed(void* webview, int load_event, void* /*user_data*/) {
+  // WEBKIT_LOAD_FINISHED == 3 in WebKitGTK 6 WebKitLoadEvent enum
+  if (load_event != 3 || !webview || !g_app.tsfn_msg) return;
+  const char* uri = g_app.syms.webkit_web_view_get_uri ? g_app.syms.webkit_web_view_get_uri(webview) : nullptr;
+  std::string payload = std::string("{\"op\":\"page_loaded\",\"url\":\"") + json_escape_str(uri) + "\"}";
+  char* copy = strdup(payload.c_str());
+  if (copy) {
+    if (napi_call_threadsafe_function(g_app.tsfn_msg, copy, napi_tsfn_nonblocking) != napi_ok) {
+      std::free(copy);
+    }
+  }
+}
+
 void on_gtk_activate(void* app, void* /*user_data*/) {
   auto& s = g_app.syms;
   const bool dark = (g_app.theme == "dark");
@@ -83,11 +117,23 @@ void on_gtk_activate(void* app, void* /*user_data*/) {
       nullptr,
       nullptr,
       0);
+  s.g_signal_connect_data(
+      webview,
+      "load-changed",
+      reinterpret_cast<void (*)()>(on_load_changed),
+      nullptr,
+      nullptr,
+      0);
 
   s.gtk_window_set_child(win, webview);
   s.webkit_web_view_load_html(webview, g_app.html.c_str(), "https://hhr.local/");
   s.gtk_window_present(win);
 }
+
+struct LoadHtmlPayload {
+  std::string html;
+  std::string base_uri;
+};
 
 int idle_eval_cb(void* data) {
   char* script = static_cast<char*>(data);
@@ -96,6 +142,27 @@ int idle_eval_cb(void* data) {
         g_app.webview, script, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
   }
   std::free(script);
+  return 0;
+}
+
+int idle_load_uri_cb(void* data) {
+  char* uri = static_cast<char*>(data);
+  if (uri && g_app.webview && g_app.running.load() && g_app.syms.webkit_web_view_load_uri) {
+    g_app.syms.webkit_web_view_load_uri(g_app.webview, uri);
+  }
+  std::free(uri);
+  return 0;
+}
+
+int idle_load_html_cb(void* data) {
+  auto* payload = static_cast<LoadHtmlPayload*>(data);
+  if (payload) {
+    if (g_app.webview && g_app.running.load() && g_app.syms.webkit_web_view_load_html) {
+      const char* base = payload->base_uri.empty() ? "https://hhr.local/" : payload->base_uri.c_str();
+      g_app.syms.webkit_web_view_load_html(g_app.webview, payload->html.c_str(), base);
+    }
+    delete payload;
+  }
   return 0;
 }
 
@@ -184,6 +251,21 @@ bool eval_gtk_js(const std::string& script) {
   char* copy = strdup(script.c_str());
   if (!copy) return false;
   g_app.syms.g_idle_add(idle_eval_cb, copy);
+  return true;
+}
+
+bool load_gtk_uri(const std::string& uri) {
+  if (!g_app.running.load() || !g_app.syms.loaded || !g_app.syms.webkit_web_view_load_uri) return false;
+  char* copy = strdup(uri.c_str());
+  if (!copy) return false;
+  g_app.syms.g_idle_add(idle_load_uri_cb, copy);
+  return true;
+}
+
+bool load_gtk_html(const std::string& html, const std::string& base_uri) {
+  if (!g_app.running.load() || !g_app.syms.loaded || !g_app.syms.webkit_web_view_load_html) return false;
+  auto* payload = new LoadHtmlPayload{html, base_uri};
+  g_app.syms.g_idle_add(idle_load_html_cb, payload);
   return true;
 }
 
