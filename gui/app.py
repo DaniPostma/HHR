@@ -42,7 +42,7 @@ class HhrDesktopApp:
         self.sidebar_open = not compact
         self.session_seq = 0
         self.state: dict = {
-            "version": "3.5.1",
+            "version": "4.0.0",
             "model": model or "kilo-auto/free",
             "mode": "build",
             "thinkingLevel": thinking or "hyper",
@@ -131,7 +131,7 @@ class HhrDesktopApp:
         tk.Frame(sb_foot, bg=THEME["border"], height=1).pack(fill=tk.X, pady=(0, 10))
         self.sb_meta_lbl = tk.Label(
             sb_foot,
-            text="v3.5.1 · Hyper-Horizon",
+            text="v4.0.0 · Hyper-Horizon",
             bg=THEME["sidebar"],
             fg=THEME["muted"],
             font=(self.fonts["ui"], 8),
@@ -634,6 +634,16 @@ class HhrDesktopApp:
                 self._scroll_to_bottom()
             elif phase == "horizon":
                 card.set_horizon(ev.get("level", "hyper"), int(ev.get("horizons", 6)))
+            elif phase in ("tool-stream", "tool_stream"):
+                card.update_write_stream(
+                    str(ev.get("toolCallId") or ""),
+                    str(ev.get("toolName") or "write_file"),
+                    str(ev.get("path") or ""),
+                    str(ev.get("text") or ""),
+                    int(ev.get("totalLines") or 0),
+                    bool(ev.get("done")),
+                )
+                self._scroll_to_bottom()
             elif phase == "tool" and ev.get("action") in (None, "done", "result"):
                 label = ev.get("summary") or ev.get("name") or "tool"
                 card.add_tool_chip(f"{ev.get('name', 'tool')}: {label}", ok=ev.get("ok", True) is not False)
@@ -685,7 +695,7 @@ class HhrDesktopApp:
         git_txt = f"{git.get('branch', '')}" if git.get("isRepo") else ""
         rss = state.get("memoryRssMb", 0)
         self.header_status.configure(text=f"{git_txt}  ·  {rss} MB" if git_txt else f"{rss} MB")
-        self.sb_meta_lbl.configure(text=f"v{state.get('version', '3.5.1')} · {state.get('thinkingLevel', 'hyper')} · {rss}MB RAM")
+        self.sb_meta_lbl.configure(text=f"v{state.get('version', '4.0.0')} · {state.get('thinkingLevel', 'hyper')} · {rss}MB RAM")
 
     def _on_close(self) -> None:
         self.bridge.stop()

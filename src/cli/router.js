@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('node:fs');
 const path = require('node:path');
 const { printMainUsage } = require('./help');
 const { runGuiLaunch } = require('./launch-gui');
@@ -21,20 +22,29 @@ const { runSessionsCli } = require('./cmd-sessions');
 const { runAuditCli } = require('./cmd-audit');
 const { runSearchCli } = require('./cmd-search');
 const { runTodosCli, runBudgetCli, runLicensesCli, runDeadExportsCli } = require('./cmd-inspect');
+const { runSetupShellCli } = require('./cmd-setup-shell');
+const { runCrawlCli } = require('./cmd-crawl');
+const { runForgeCli } = require('./cmd-forge');
+const { runSwarmCli } = require('./cmd-swarm');
+const { runTradeLaunch } = require('./launch-trade');
+const { runStudioLaunch } = require('./launch-studio');
+const { runAddAiCli } = require('./cmd-add-ai');
+
+const TUI_BOOT_FLAGS = new Set(['--god', '--tui']);
 
 function dispatchCli(args, repoRoot) {
-  if (args.includes('--version') || args.includes('-v')) {
+  if (args.includes('--version') || args.includes('-v') || args[0] === 'version') {
     const pkg = require(path.join(repoRoot, 'package.json'));
     console.log(pkg.version);
     process.exit(0);
   }
 
-  if (args.includes('--help') || args.includes('-h')) {
+  if (args[0] === '--help' || args[0] === '-h' || args[0] === 'help' || args[0] === 'h') {
     console.log(printMainUsage());
     process.exit(0);
   }
 
-  if (args.includes('--update') || args.includes('-u') || args.includes('--check-update')) {
+  if (args.includes('--update') || args.includes('-u') || args.includes('--check-update') || args[0] === 'update') {
     const updater = require('../updater');
     updater.runCliUpdate({ checkOnly: args.includes('--check-update') })
       .then((res) => process.exit(res && res.ok ? 0 : 1))
@@ -42,6 +52,36 @@ function dispatchCli(args, repoRoot) {
         console.error(`hhr: update failed: ${(err && err.message) || err}`);
         process.exit(1);
       });
+    return true;
+  }
+
+  if (args.includes('--crawl') || args.some((a) => a.startsWith('--crawl=')) || args[0] === 'crawl') {
+    runCrawlCli(args);
+    return true;
+  }
+
+  if (args.includes('--forge') || args.some((a) => a.startsWith('--forge=')) || args[0] === 'forge') {
+    runForgeCli(args);
+    return true;
+  }
+
+  if (args.includes('--swarm') || args.some((a) => a.startsWith('--swarm=')) || args[0] === 'swarm') {
+    runSwarmCli(args);
+    return true;
+  }
+
+  if (args.includes('--trade') || args[0] === 'trade') {
+    runTradeLaunch(args, repoRoot);
+    return true;
+  }
+
+  if (args.includes('--studio') || args[0] === 'studio') {
+    runStudioLaunch(args.filter((a) => a !== '--studio' && a !== 'studio'), repoRoot);
+    return true;
+  }
+
+  if (args.some((a) => /^--add-ai(?:-(?:tui|gui))?(?:=|$)/.test(a) || /^add-ai(?:-(?:tui|gui))?$/.test(a))) {
+    runAddAiCli(args);
     return true;
   }
 
@@ -73,8 +113,16 @@ function dispatchCli(args, repoRoot) {
     case 'budget': runBudgetCli(args); return true;
     case 'licenses': runLicensesCli(args); return true;
     case 'dead-exports': runDeadExportsCli(args); return true;
+    case 'setup-shell': runSetupShellCli(args.slice(1)); return true;
     case 'run': runCommand(args.slice(1)); return true;
-    default: return false;
+    default: {
+      if (args.length > 0 && !TUI_BOOT_FLAGS.has(args[0]) && (args[0].startsWith('-') || !fs.existsSync(args[0]))) {
+        console.error(`hhr: unknown command or option "${args[0]}"`);
+        console.error('Run "hhr help" or "hhr --help" for usage.');
+        process.exit(1);
+      }
+      return false;
+    }
   }
 }
 

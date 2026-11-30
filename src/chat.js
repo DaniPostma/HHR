@@ -275,7 +275,7 @@ function contentRenderOptions(options = {}) {
 // (a live streaming turn, running tool cards with spinner glyph + duration
 // badge) never consult the memo: they keep the exact pre-memo path, and the
 // dynamic glyphs stay render-time data, never cached layout.
-const LAYOUT_WATCHED_FIELDS = ['text', 'thinking', 'output', 'summary', 'collapsed', 'status', 'durationMs', 'label', 'toolName', 'diffLines', 'diffScrollOffset'];
+const LAYOUT_WATCHED_FIELDS = ['text', 'thinking', 'output', 'summary', 'collapsed', 'status', 'durationMs', 'label', 'toolName', 'diffLines', 'diffScrollOffset', 'tailPreview', 'streamingWrite'];
 const watchedLayoutMessages = new WeakSet();
 // Never part of the static fingerprint: `streaming` gates memo eligibility
 // itself; activityFrame/activityTick only affect frames the memo is skipped
@@ -404,6 +404,8 @@ function toolBodyLines(message, displayCollapsed, width) {
       collapsed: displayCollapsed,
       scrollOffset: (message && message.diffScrollOffset) || 0,
       maxVisibleRows: 12,
+      tailPreview: Boolean(message && message.tailPreview),
+      streamingWrite: Boolean(message && message.streamingWrite),
     });
     if (message && typeof message === 'object') message._diffMaxScroll = card.maxScroll;
     return [...(preamble ? wrap(preamble, width) : []), ...card.lines];
@@ -437,6 +439,7 @@ class Chat {
     // 1.4.0: per-message thinking expansion state, keyed by message object so
     // restored sessions start collapsed without persisting extra fields.
     this._thinkingOpen = new WeakMap();
+    this._defaultThinkingOpen = false;
     // 1.5.0 "Silk": shared progress widget behind the activity card (see
     // _ensureProgress). Keyed by label|state so a carried activity keeps its
     // elapsed time; cols cached so resizes rebuild the bar at the right width.
@@ -498,14 +501,29 @@ class Chat {
   // shell can bind either form.
   isThinkingExpanded(message) {
     const target = typeof message === 'number' ? this.messages[message] : message;
-    return !!(target && typeof target === 'object' && this._thinkingOpen.get(target) === true);
+    if (!target || typeof target !== 'object') return false;
+    if (this._thinkingOpen.has(target)) return this._thinkingOpen.get(target) === true;
+    return Boolean(this._defaultThinkingOpen);
   }
 
   toggleThinking(message) {
     const target = typeof message === 'number' ? this.messages[message] : message;
     if (!target || typeof target !== 'object') return false;
-    const next = this._thinkingOpen.get(target) !== true;
+    const next = !this.isThinkingExpanded(target);
     this._thinkingOpen.set(target, next);
+    this._mutate();
+    return next;
+  }
+
+  toggleAllThinking() {
+    const next = !this._defaultThinkingOpen;
+    this._defaultThinkingOpen = next;
+    for (let i = 0; i < this.messages.length; i += 1) {
+      const m = this.messages[i];
+      if (m && typeof m === 'object' && typeof m.thinking === 'string' && m.thinking) {
+        this._thinkingOpen.set(m, next);
+      }
+    }
     this._mutate();
     return next;
   }
@@ -689,6 +707,7 @@ class Chat {
     this._lineLayoutCache = new WeakMap();
     this._visibleBlockEntries = [];
     this._thinkingOpen = new WeakMap();
+    this._defaultThinkingOpen = false;
     this._runningCards = 0;
     this._layoutMemo = null;
     this._regionsLayout = null;

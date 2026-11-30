@@ -815,7 +815,28 @@ function normalizeMessages(messages, prompt) {
 }
 
 // Convert OpenAI-normalized conversation + tools into Anthropic Messages API body.
-function buildAnthropicBody({ model, conversation, tools, toolChoice = 'auto', thinkingLevel, omitThinking = false }) {
+// clamp requested max_tokens to known per-provider / per-model hard limits so 128k never 400s
+function clampMaxOutputTokens(requested, modelId = '', providerId = '') {
+  const req = Math.max(256, Math.floor(Number(requested) || 32768));
+  const envCap = Number.parseInt(process.env.HHR_MAX_OUTPUT_TOKENS ?? '', 10);
+  const m = String(modelId || '').toLowerCase();
+  const p = String(providerId || '').toLowerCase();
+  let cap = 131072;
+  if (p === 'dxn1kaggle') cap = 2048;
+  else if (m.includes('gemini') || p.includes('gemini') || p.includes('google')) cap = 65536;
+  else if (/claude-3-5|claude-3\.5|haiku/.test(m)) cap = 8192;
+  else if (/claude-.*4[.-]6/.test(m)) cap = 128000;
+  else if (/claude-/.test(m) || p === 'anthropic') cap = 64000;
+  else if (/gpt-4o|gpt-4-turbo/.test(m)) cap = 16384;
+  else if (/gpt-4\.1/.test(m)) cap = 32768;
+  else if (/\b(?:o1|o3|o4|gpt-5)\b/.test(m)) cap = 100000;
+  else if (/deepseek-chat|deepseek-v3/.test(m)) cap = 8192;
+  else if (/deepseek|qwen|llama|mistral/.test(m) || /groq|together|fireworks|cerebras|nvidia/.test(p)) cap = 65536;
+  if (Number.isFinite(envCap) && envCap >= 256) cap = Math.min(cap, envCap);
+  return Math.min(req, cap);
+}
+
+function buildAnthropicBody({ model, providerId = 'anthropic', conversation, tools, toolChoice = 'auto', thinkingLevel, omitThinking = false }) {
   const effThink = resolveEffectiveThinkingLevel(thinkingLevel);
   const thinkSpec = hyperHorizonModule ? hyperHorizonModule.getThinkingSpec(effThink) : null;
   const enableAnthropicThink = Boolean(
@@ -877,10 +898,21 @@ function buildAnthropicBody({ model, conversation, tools, toolChoice = 'auto', t
     rawMessages.unshift({ role: 'user', content: [{ type: 'text', text: 'Continue.' }] });
   }
 
-  const baseMaxTokens = Array.isArray(tools) && tools.length ? 8192 : 4096;
-  const maxTokens = enableAnthropicThink
+  const baseMaxTokens = Array.isArray(tools) && tools.length ? 131072 : 32768;
+  const rawMaxTokens = enableAnthropicThink
     ? Math.max(baseMaxTokens, thinkSpec.maxTokens, thinkSpec.anthropicBudgetTokens + 4096)
     : baseMaxTokens;
+  const maxTokens = clampMaxOutputTokens(rawMaxTokens, model, providerId);
+  // mark the latest prior turn block as an ephemeral prompt-cache checkpoint to cut cache-read tokens
+  if (rawMessages.length >= 2) {
+    const cpMsg = rawMessages[rawMessages.length - 2];
+    if (cpMsg && Array.isArray(cpMsg.content) && cpMsg.content.length) {
+      const lastBlock = cpMsg.content[cpMsg.content.length - 1];
+      if (lastBlock && typeof lastBlock === 'object') {
+        lastBlock.cache_control = { type: 'ephemeral' };
+      }
+    }
+  }
   const body = {
     model,
     max_tokens: maxTokens,
@@ -891,7 +923,11 @@ function buildAnthropicBody({ model, conversation, tools, toolChoice = 'auto', t
     body.thinking = { type: 'enabled', budget_tokens: thinkSpec.anthropicBudgetTokens };
   }
   if (systemParts.length) {
-    body.system = systemParts.join('\n\n');
+    body.system = [{
+      type: 'text',
+      text: systemParts.join('\n\n'),
+      cache_control: { type: 'ephemeral' },
+    }];
   }
   if (Array.isArray(tools) && tools.length && toolChoice !== 'none') {
     body.tools = tools
@@ -903,6 +939,9 @@ function buildAnthropicBody({ model, conversation, tools, toolChoice = 'auto', t
           ? t.function.parameters
           : { type: 'object', properties: {} },
       }));
+    if (body.tools.length) {
+      body.tools[body.tools.length - 1].cache_control = { type: 'ephemeral' };
+    }
     if (toolChoice === 'required') body.tool_choice = { type: 'any' };
     else if (toolChoice === 'auto') body.tool_choice = { type: 'auto' };
   }
@@ -912,6 +951,10 @@ function buildAnthropicBody({ model, conversation, tools, toolChoice = 'auto', t
 function buildModelRequest({ model, provider = null, prompt, messages, tools, toolChoice = 'auto', thinkingLevel, omitReasoningEffort = false }) {
   const id = String(model || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
   const conversation = normalizeMessages(messages, prompt);
+  try {
+    const wg = require('./workflow-guard');
+    if (wg && typeof wg.sanitizeToolCallPairs === 'function') wg.sanitizeToolCallPairs(conversation);
+  } catch (_) {}
   const route = resolveRoute(id, provider);
   const protocol = route.protocol || 'openai-chat-completions';
   const effThink = resolveEffectiveThinkingLevel(thinkingLevel);
@@ -934,10 +977,11 @@ function buildModelRequest({ model, provider = null, prompt, messages, tools, to
 
   let body;
   if (protocol === 'anthropic-messages') {
-    body = buildAnthropicBody({ model: route.model, conversation, tools, toolChoice, thinkingLevel: effThink, omitThinking: omitReasoningEffort });
+    body = buildAnthropicBody({ model: route.model, providerId: route.providerId || route.route, conversation, tools, toolChoice, thinkingLevel: effThink, omitThinking: omitReasoningEffort });
   } else {
-    let maxTokens = Array.isArray(tools) && tools.length ? 8192 : (thinkSpec ? thinkSpec.maxTokens : 4096);
+    let maxTokens = Array.isArray(tools) && tools.length ? 131072 : (thinkSpec ? Math.max(32768, thinkSpec.maxTokens) : 32768);
     if (thinkSpec && effThink === 'hyper') maxTokens = Math.max(maxTokens, thinkSpec.maxTokens);
+    maxTokens = clampMaxOutputTokens(maxTokens, route.model, route.providerId || route.route);
     if (route.providerId === 'dxn1kaggle') {
       const rawChars = JSON.stringify(conversation).length + (Array.isArray(tools) ? JSON.stringify(tools).length : 0);
       const estPromptTokens = Math.ceil(rawChars / 3.2);
@@ -951,8 +995,12 @@ function buildModelRequest({ model, provider = null, prompt, messages, tools, to
       max_tokens: maxTokens,
       stream: true,
     };
-    if (!omitReasoningEffort && thinkSpec && route.providerId !== 'dxn1kaggle' && effThink !== 'fast') {
-      body.reasoning_effort = thinkSpec.openaiReasoningEffort;
+    if (!omitReasoningEffort && route.providerId !== 'dxn1kaggle' && effThink !== 'fast') {
+      const effort = (thinkSpec && thinkSpec.openaiReasoningEffort) || 'high';
+      body.reasoning_effort = effort;
+      if (route.route === 'kilocode' || /openrouter|kilo/i.test(String(route.url || ''))) {
+        body.reasoning = { effort, exclude: false };
+      }
     }
     if (Array.isArray(tools) && tools.length) {
       body.tools = tools;
@@ -976,7 +1024,85 @@ function buildModelRequest({ model, provider = null, prompt, messages, tools, to
   };
 }
 
-async function sendModelRequest(request, model, onChunk, signal, onThinking) {
+// incrementally decodes a JSON string property from an incomplete tool arguments buffer
+function extractPartialJsonStringField(rawArgs, fieldNames) {
+  const src = String(rawArgs || '');
+  const names = Array.isArray(fieldNames) ? fieldNames : [fieldNames];
+  for (const key of names) {
+    const keyRe = new RegExp(`"${key}"\\s*:\\s*"`, 'g');
+    const match = keyRe.exec(src);
+    if (!match) continue;
+    let out = '';
+    let i = match.index + match[0].length;
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === '"') return { found: true, complete: true, value: out };
+      if (ch === '\\') {
+        if (i + 1 >= src.length) return { found: true, complete: false, value: out };
+        const esc = src[i + 1];
+        if (esc === 'n') out += '\n';
+        else if (esc === 'r') out += '\r';
+        else if (esc === 't') out += '\t';
+        else if (esc === '"' || esc === '\\' || esc === '/') out += esc;
+        else if (esc === 'b') out += '\b';
+        else if (esc === 'f') out += '\f';
+        else if (esc === 'u' && i + 5 < src.length) {
+          const hex = src.slice(i + 2, i + 6);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+            out += String.fromCharCode(parseInt(hex, 16));
+            i += 6;
+            continue;
+          }
+          out += esc;
+        } else {
+          out += esc;
+        }
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    return { found: true, complete: false, value: out };
+  }
+  return { found: false, complete: false, value: '' };
+}
+
+const STREAMABLE_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'replace_file_content']);
+
+function emitToolDeltaIfChanged(current, key, onToolDelta, deltaState) {
+  if (typeof onToolDelta !== 'function' || !current || !current.function) return;
+  const toolName = String(current.function.name || '');
+  if (!STREAMABLE_WRITE_TOOLS.has(toolName)) return;
+  const rawArgs = String(current.function.arguments || '');
+  if (!rawArgs) return;
+  const pathRes = extractPartialJsonStringField(rawArgs, ['path', 'Path', 'file', 'target_file']);
+  const textFields = toolName === 'write_file'
+    ? ['content', 'Content']
+    : ['new_text', 'new_string', 'replacement', 'Replacement', 'content'];
+  const textRes = extractPartialJsonStringField(rawArgs, textFields);
+  if (!pathRes.found && !textRes.found) return;
+  const id = String(current.id || key || 'tool_0');
+  const prev = deltaState.get(id) || { path: '', len: 0 };
+  const nextPath = pathRes.found ? pathRes.value : prev.path;
+  const nextText = textRes.found ? textRes.value : '';
+  if (nextText.length <= prev.len && nextPath === prev.path) return;
+  const delta = nextText.slice(prev.len);
+  deltaState.set(id, { path: nextPath, len: nextText.length });
+  try {
+    onToolDelta({
+      toolCallId: id,
+      toolName,
+      path: nextPath,
+      text: nextText,
+      delta,
+      totalLines: nextText ? nextText.split('\n').length : 0,
+      done: false,
+    });
+  } catch (_) {}
+}
+
+async function sendModelRequest(request, model, onChunk, signal, onThinking, onToolDelta) {
   const controller = new AbortController();
   const providerLabel = request.label || 'Kilo Code'; // UPSTREAMS: per-route provider name for messages.
   const startedAt = Date.now(); // 1.7.1 perf (R5): ttfb reference point.
@@ -994,6 +1120,7 @@ async function sendModelRequest(request, model, onChunk, signal, onThinking) {
   let capacity = null;
   let ttfbMs = null; // 1.7.1 perf (R5): ms to the first content chunk; null before it.
   let firstOutputAt = null; // First output token timestamp (text, thinking, or tool_call) for accurate t/s
+  const toolDeltaState = new Map();
   const noteFirstOutput = () => { if (firstOutputAt === null) firstOutputAt = Date.now(); };
   const streamedToolCalls = new Map();
   // "First byte" for failover (R4 gap): any content, thinking, or tool-call
@@ -1078,6 +1205,7 @@ async function sendModelRequest(request, model, onChunk, signal, onThinking) {
           const current = streamedToolCalls.get(String(idx));
           if (current) {
             current.function.arguments += d.partial_json;
+            emitToolDeltaIfChanged(current, String(idx), onToolDelta, toolDeltaState);
           }
         }
         return;
@@ -1090,6 +1218,14 @@ async function sendModelRequest(request, model, onChunk, signal, onThinking) {
     if (delta && typeof delta === 'object') {
       if (typeof delta.reasoning_content === 'string') emitThinking(delta.reasoning_content);
       if (typeof delta.reasoning === 'string') emitThinking(delta.reasoning);
+      if (typeof delta.thinking === 'string') emitThinking(delta.thinking);
+      if (Array.isArray(delta.reasoning_details)) {
+        for (const rd of delta.reasoning_details) {
+          if (!rd || typeof rd !== 'object') continue;
+          if (typeof rd.text === 'string' && rd.text) emitThinking(rd.text);
+          else if (typeof rd.summary === 'string' && rd.summary) emitThinking(rd.summary);
+        }
+      }
     }
     const deltas = event.choices && event.choices[0] && event.choices[0].delta && event.choices[0].delta.tool_calls;
     if (!Array.isArray(deltas)) return;
@@ -1111,6 +1247,7 @@ async function sendModelRequest(request, model, onChunk, signal, onThinking) {
       if (typeof fn.name === 'string') current.function.name += fn.name;
       if (typeof fn.arguments === 'string') current.function.arguments += fn.arguments;
       streamedToolCalls.set(key, current);
+      emitToolDeltaIfChanged(current, key, onToolDelta, toolDeltaState);
     }
   });
 
@@ -1316,10 +1453,10 @@ async function sendModelRequest(request, model, onChunk, signal, onThinking) {
 // One upstream attempt of a chat call: build the request for the candidate
 // model, send it, and record the measurement (one record per real upstream
 // call, so retries and failovers show up honestly in the router stats).
-async function attemptChatCall({ model, build, buildOpts, onChunk, signal, onThinking }) {
+async function attemptChatCall({ model, build, buildOpts, onChunk, signal, onThinking, onToolDelta }) {
   const request = build(model, buildOpts);
   const startedAt = Date.now();
-  const result = await sendModelRequest(request, model, onChunk, signal, onThinking);
+  const result = await sendModelRequest(request, model, onChunk, signal, onThinking, onToolDelta);
   // A13 router hookup: one measurement per upstream attempt, tier derived
   // from the candidate model. Failures of the router module are swallowed above.
   recordChatCall({ model, startedAt, success: Boolean(result && result.ok) });
@@ -1370,7 +1507,7 @@ function isTransientFailure(result) {
 // cancellation, non-transient failures, and any failure after the first
 // streamed byte return immediately — mid-stream errors stay stream errors
 // owned by the watchdogs.
-async function sendWithFailover({ model, provider = null, build, onChunk, onThinking, onFailover, signal }) {
+async function sendWithFailover({ model, provider = null, build, onChunk, onThinking, onToolDelta, onFailover, signal }) {
   const chain = failoverCandidates(model, provider);
   const emitFailover = (from, to, attempt, reason) => {
     if (typeof onFailover !== 'function') return;
@@ -1389,7 +1526,7 @@ async function sendWithFailover({ model, provider = null, build, onChunk, onThin
         await sleepFailoverDelay(waitMs, signal);
         if (signal && signal.aborted) return canceledResult();
       }
-      let result = await attemptChatCall({ model: candidate, build, onChunk, signal, onThinking });
+      let result = await attemptChatCall({ model: candidate, build, onChunk, signal, onThinking, onToolDelta });
       if (
         result
         && !result.ok
@@ -1405,6 +1542,7 @@ async function sendWithFailover({ model, provider = null, build, onChunk, onThin
           onChunk,
           signal,
           onThinking,
+          onToolDelta,
         });
       }
       last = result;
@@ -1454,7 +1592,7 @@ async function ask({ prompt, messages, onChunk, model = DEFAULT_MODEL, provider 
   // backoff, then walk the candidate chain; onFailover (optional) reports each
   // transition for the UI. Offline-first is preserved — only actual request
   // failures retry, and the result mapping below is unchanged.
-  const result = await sendWithFailover({ model: selectedModel, provider, build, onChunk, onThinking, onFailover, signal });
+  const result = await sendWithFailover({ model: selectedModel, provider, build, onChunk, onThinking, onToolDelta, onFailover, signal });
   if (result.canceled) return { text: '', route: null, canceled: true, error: null, usage: result.usage || null, thinking: result.thinking || '', capacity: result.capacity || null, ttfbMs: result.ttfbMs == null ? null : result.ttfbMs };
   if (!result.ok || !result.text) {
     // 1.7.1 perf (R5) conflict-retry: `request` is out of scope since the R4
@@ -1465,7 +1603,7 @@ async function ask({ prompt, messages, onChunk, model = DEFAULT_MODEL, provider 
   return { text: result.text, route: result.route || 'kilocode', error: null, usage: result.usage || null, thinking: result.thinking || '', capacity: result.capacity || null, ttfbMs: result.ttfbMs == null ? null : result.ttfbMs };
 }
 
-async function askWithTools({ messages, tools, onChunk, model = DEFAULT_MODEL, provider = null, toolChoice = 'auto', thinkingLevel, signal, onThinking, onFailover }) {
+async function askWithTools({ messages, tools, onChunk, model = DEFAULT_MODEL, provider = null, toolChoice = 'auto', thinkingLevel, signal, onThinking, onToolDelta, onFailover }) {
   const selectedModel = String(model || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
   try {
     await maybeEnsureKaggle(selectedModel, provider, { onThinking, signal });
@@ -1486,7 +1624,7 @@ async function askWithTools({ messages, tools, onChunk, model = DEFAULT_MODEL, p
   });
   // Retry + failover (R4 gap): same policy as ask() above; the result mapping
   // below is unchanged from the single-attempt behavior.
-  const result = await sendWithFailover({ model: selectedModel, provider, build, onChunk, onThinking, onFailover, signal });
+  const result = await sendWithFailover({ model: selectedModel, provider, build, onChunk, onThinking, onToolDelta, onFailover, signal });
   if (result.canceled) return { text: '', toolCalls: [], route: null, canceled: true, error: null, usage: result.usage || null, thinking: result.thinking || '', capacity: result.capacity || null, ttfbMs: result.ttfbMs == null ? null : result.ttfbMs };
   if (!result.ok) {
     // 1.7.1 perf (R5) conflict-retry: same out-of-scope `request` fix as ask().
@@ -1538,4 +1676,5 @@ module.exports = {
   listProviders,
   getProvider,
   testProviderConnection,
+  extractPartialJsonStringField,
 };

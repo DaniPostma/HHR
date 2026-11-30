@@ -13,6 +13,16 @@ async function runCliAndDevtoolsTests() {
   const binPath = path.join(tuiRoot, 'bin', 'hhr.js');
   const helpOut = execFileSync('node', [binPath, '--help'], { cwd: tuiRoot, encoding: 'utf8' });
   assert.ok(helpOut.includes('skills') && helpOut.includes('budget') && helpOut.includes('todos'));
+  for (const needle of ['--crawl', '--forge', '--swarm', '--trade', '--studio', '--add-ai', 'setup-shell']) {
+    assert.ok(helpOut.includes(needle), `main help output should list ${needle}`);
+  }
+  const helpSubcmdOut = execFileSync('node', [binPath, 'help'], { cwd: tuiRoot, encoding: 'utf8' });
+  assert.strictEqual(helpSubcmdOut, helpOut, '`hhr help` should match `hhr --help` instead of booting TUI');
+
+  const { spawnSync } = require('node:child_process');
+  const unknownRes = spawnSync('node', [binPath, '--not-a-real-hhr-flag'], { cwd: tuiRoot, encoding: 'utf8' });
+  assert.strictEqual(unknownRes.status, 1);
+  assert.ok((unknownRes.stderr || '').includes('unknown command or option'));
 
   const skillsJson = JSON.parse(execFileSync('node', [binPath, 'skills', '--json'], { cwd: tuiRoot, encoding: 'utf8' }));
   assert.strictEqual(skillsJson.ok, true);

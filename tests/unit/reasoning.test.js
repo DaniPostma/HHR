@@ -30,8 +30,8 @@ async function runReasoningUnitTests() {
   const hyperSpec = hh.getThinkingSpec('hyper');
   assert.strictEqual(hyperSpec.horizons, 6);
   assert.strictEqual(hyperSpec.openaiReasoningEffort, 'high');
-  assert.strictEqual(hyperSpec.anthropicBudgetTokens, 16384);
-  assert.strictEqual(hyperSpec.maxTokens, 20480);
+  assert.strictEqual(hyperSpec.anthropicBudgetTokens, 32768);
+  assert.strictEqual(hyperSpec.maxTokens, 65536);
 
   // 2. Prompt horizon classification + directive builder
   const analysis = hh.analyzePromptHorizon('Refactor auth session token lock & async race bug across modules carefully');
@@ -100,7 +100,7 @@ async function runReasoningUnitTests() {
     toolChoice: 'auto',
     thinkingLevel: 'hyper',
   });
-  assert.deepStrictEqual(anthReq.thinking, { type: 'enabled', budget_tokens: 16384 });
+  assert.deepStrictEqual(anthReq.thinking, { type: 'enabled', budget_tokens: 32768 });
   assert.ok(anthReq.max_tokens > anthReq.thinking.budget_tokens);
 
   const anthReqToolForced = gateway.buildAnthropicBody({
@@ -164,7 +164,7 @@ async function runReasoningUnitTests() {
   const statsRes = await extra.runExtraCommandAction('/stats', 'src/reasoning', { cwd: tuiRoot, thinkingLevel: 'hyper' });
   assert.ok(statsRes.output.includes('HHR Workspace Telemetry') && statsRes.output.includes('MB RSS'));
 
-  const sb = renderSidebar(40, { hhrVersion: '3.5.1', thinkingLevel: 'hyper', cwd: tuiRoot }).lines.map(stripAnsi).join('\n');
+  const sb = renderSidebar(40, { hhrVersion: '4.0.0', thinkingLevel: 'hyper', cwd: tuiRoot }).lines.map(stripAnsi).join('\n');
   assert.ok(sb.includes('Horizon') && sb.includes('hyper reasoning'));
   assert.ok(sb.includes('MB RSS') && sb.includes('heap'));
 

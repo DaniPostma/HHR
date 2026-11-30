@@ -176,14 +176,14 @@ const std::string& chat_feed_js() {
     $('aprPillVal').textContent = aprText;
 
     const git = state.git || {};
-    $('topMeta').textContent = git.isRepo ? `${git.branch}${git.dirtyCount ? ` (${git.dirtyCount})` : ''}` : `v${state.version || '3.5.1'}`;
+    $('topMeta').textContent = git.isRepo ? `${git.branch}${git.dirtyCount ? ` (${git.dirtyCount})` : ''}` : `v${state.version || '4.0.0'}`;
     const activePrompt = (Array.isArray(state.sysPrompts) ? state.sysPrompts : []).find((p) => p.id === state.sysPrompt);
     const showPromptBadge = activePrompt && !activePrompt.isDefault;
     $('topPromptSep').style.display = showPromptBadge ? 'inline' : 'none';
     $('topPromptName').style.display = showPromptBadge ? 'inline' : 'none';
     if (showPromptBadge) $('topPromptName').textContent = activePrompt.name || activePrompt.id;
     renderSysPrompts();
-    $('sbVer').textContent = `hhr v${state.version || '3.5.1'}`;
+    $('sbVer').textContent = `hhr v${state.version || '4.0.0'}`;
     $('sbMem').textContent = `${state.memoryRssMb || 0} MB`;
   }
 

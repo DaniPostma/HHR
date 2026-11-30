@@ -710,7 +710,7 @@ class FrameTelemetry {
 }
 
 function paintCockpitHeader(grid, meta = {}) {
-  const version = meta.version || '3.5.1';
+  const version = meta.version || '4.0.0';
   const model = meta.model || 'default';
   const branch = meta.branch || '';
   const status = meta.status || 'idle';
@@ -1000,7 +1000,7 @@ function buildDiagnosticCompositorSnapshot(width = 80, height = 24, payload = {}
   const comp = new DoubleBufferCompositor(width, height, null);
   const grid = comp.beginFrame();
   paintCockpitHeader(grid, {
-    version: payload.version || '3.5.1',
+    version: payload.version || '4.0.0',
     model: payload.model || 'default',
     branch: payload.branch || 'main',
     status: payload.status || 'ready',

@@ -284,7 +284,16 @@ function renderOverviewTab(store, innerW, runtimeInfo = {}) {
       const wg = require('../workflow-guard');
       const st = wg.getRateBudgetStatus(guard);
       rateVal = `${st.used}/${st.cap} req/h (${st.burnPerMin}/m)`;
-      savedVal = `${st.coalescedSaved} chained · ${st.cacheHits} cached`;
+      savedVal = `${st.coalescedSaved} chained · ${st.cacheHits} cached · ~${st.tokensSavedEst || 0} tok`;
+    } catch (_) {}
+  }
+  const skillRt = global.__hhrSkillRuntime || null;
+  let skillsVal = '0/2 active';
+  if (skillRt && typeof skillRt.getStats === 'function') {
+    try {
+      const sk = skillRt.getStats();
+      const names = sk.activeNames && sk.activeNames.length ? sk.activeNames.join(',') : 'none';
+      skillsVal = `${sk.activeCount}/2 (${names}) · +${sk.loads}/-${sk.unloads} (~${sk.tokensReclaimed} tok)`;
     } catch (_) {}
   }
   const pairs = [
@@ -292,6 +301,7 @@ function renderOverviewTab(store, innerW, runtimeInfo = {}) {
     { key: 'Frame p95', value: `${frameStats.p95.toFixed(1)}ms (~${estFps}fps)`, tone: frameStats.p95 > 32 ? 'warn' : 'ok' },
     { key: 'Req Budget', value: rateVal, tone: 'accent' },
     { key: 'Calls Saved', value: savedVal, tone: 'ok' },
+    { key: 'Skills', value: skillsVal, tone: 'accent' },
     { key: 'Tool Calls', value: `${store.counters.toolCalls} (${store.counters.toolErrors} err)`, tone: store.counters.toolErrors > 0 ? 'err' : 'ok' },
     { key: 'Heap Used', value: `${mem.heapUsedMb} / ${mem.heapTotalMb}`, tone: mem.heapRatio > 0.85 ? 'warn' : 'ok' },
     { key: 'Model', value: String(runtimeInfo.model || 'default'), tone: 'accent' },

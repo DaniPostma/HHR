@@ -31,8 +31,8 @@ const THINKING_LEVELS = Object.freeze({
     id: 'deep',
     label: 'Deep',
     openaiReasoningEffort: 'high',
-    anthropicBudgetTokens: 10000,
-    maxTokens: 14336,
+    anthropicBudgetTokens: 16384,
+    maxTokens: 32768,
     horizons: 4,
     allowCritique: true,
     summary: 'High reasoning effort + failure-tree & multi-alternative evaluation',
@@ -41,8 +41,8 @@ const THINKING_LEVELS = Object.freeze({
     id: 'hyper',
     label: 'Hyper-Horizon',
     openaiReasoningEffort: 'high',
-    anthropicBudgetTokens: 16384,
-    maxTokens: 20480,
+    anthropicBudgetTokens: 32768,
+    maxTokens: 65536,
     horizons: 6,
     allowCritique: true,
     summary: 'Maximum 6-horizon deliberation, edge-case adversarial check & high token headroom',
@@ -55,6 +55,8 @@ const RISK_DOMAINS = [
   { id: 'architecture', re: /\b(?:refactor|architect|migrate|schema|contract|interface|pipeline|scheduler|router|plugin|state)\b/i, label: 'System architecture & invariants' },
   { id: 'debugging', re: /\b(?:bug|crash|fail|broken|hang|freeze|leak|regression|exception|undefined|nan|corrupt|flaky)\b/i, label: 'Root-cause diagnosis' },
   { id: 'algorithms', re: /\b(?:graph|dag|tree|sort|search|parse|ast|complexity|optimize|cache|index|regex)\b/i, label: 'Algorithmic correctness & bounds' },
+  { id: 'ui_design', re: /\b(?:tkinter|gui|ui|ux|visual|stunning|beautiful|polish|layout|theme|palette|canvas|dashboard|widget|animation|chart|app)\b/i, label: 'Visual hierarchy, layout & UX polish' },
+  { id: 'greenfield', re: /\b(?:make|build|create|implement|design|from scratch|full|complete)\b/i, label: 'End-to-end architecture & completeness' },
 ];
 
 let lastTurnTrace = null;
@@ -127,16 +129,16 @@ function buildHorizonSystemDirective(options = {}) {
     : 'Evaluate implicit invariants, failure modes, and side effects carefully.';
 
   const phases = [
-    '1) Decompose exact user goal, constraints, and non-negotiable invariants before touching tools or writing an answer.',
-    '2) Trace failure tree & edge cases: null/empty inputs, boundary values, async/order races, backward compatibility, error paths.',
-    '3) Weigh at least two competing hypotheses or implementations internally; pick the simplest, most cohesive design.',
+    '1) Decode exact user goal, implicit assumptions, and possible typos (e.g. "/home/Downloads" when $HOME is "/home/<user>" -> resolve to "$HOME/Downloads" immediately) BEFORE calling any tool.',
+    '2) Do NOT fire a 20-token stub thought just to probe a path. Spend deep, thorough internal reasoning upfront designing the complete architecture, visual layout/palette/motion (for UI/apps), data flow, and edge cases before your first write/bash call.',
+    '3) Trace failure tree & edge cases: permission boundaries, ENOENT paths, null/empty inputs, async/order races, backward compatibility, and error recovery.',
+    '4) Weigh at least two competing implementations internally; pick the cleanest, richest, most cohesive design.',
   ];
   if (spec.horizons >= 4) {
-    phases.push('4) Plan minimal, high-signal read/diagnostic tool batches first; never extrapolate unread code or unverified test output.');
+    phases.push('5) Batch minimal, high-signal read/diagnostic tool calls together; never extrapolate unread code or unverified test output.');
   }
   if (spec.horizons >= 5) {
-    phases.push('5) Check cross-module ripple effects (callers, schemas, exports, tests, CLI UX) before finalizing any change.');
-    phases.push('6) Pre-answer adversarial review: inspect whether any edge case, contradiction, or unverified claim slipped into your draft before answering.');
+    phases.push('6) Check cross-module ripple effects (callers, schemas, exports, tests, CLI UX) and run an adversarial pre-mortem before finalizing.');
   }
 
   return [

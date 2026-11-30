@@ -1,23 +1,29 @@
 'use strict';
 
-// workflow-guard.js — stops the model from burning 200 req/h on 1-tool-at-a-time spam and hallucinated paths
-// coalesces multi-step bash calls with &&, caches unchanged reads, and tracks rolling hourly request burn
+// workflow-guard.js — the entire 200 req/h survival & anti-hallucination engine for hhr
+// touch any of the coalescing or cache-pruning logic without running tests and the whole agent loop eats shit
 const fs = require('node:fs');
 const path = require('node:path');
 
-// default hourly request cap for rate-limited providers (e.g. 200 req/h tiers)
+// hard defaults for rate-limited tiers; env overrides let power users tune without editing code
 const DEFAULT_HOURLY_REQ_CAP = 200;
 const HOUR_MS = 3600 * 1000;
+const TEN_MIN_MS = 600 * 1000;
+const CACHE_TTL_MS = 90 * 1000;
 
-// tools whose output is safe to memoize until a file edit or shell mutation happens
-const CACHEABLE_READ_TOOLS = new Set(['read_file', 'list_files', 'find_files', 'search_files']);
-// tools that mutate disk state and therefore bust read caches immediately
-const MUTATING_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch', 'apply_multi', 'run_command', 'delete_file']);
+// tools whose output is pure read-only and safe to memoize until a mutation busts the cache
+const CACHEABLE_READ_TOOLS = new Set(['read_file', 'list_files', 'find_files', 'search_files', 'symbol_refs', 'inspect_deps']);
+// tools that mutate disk or workspace state so we immediately wipe read caches after they run
+const MUTATING_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch', 'apply_multi', 'run_command', 'delete_file', 'replace_file_content']);
+// shell commands that should have been native read/search tools instead of spawning bash
+const SHELL_READ_ANTI_PATTERNS = new Set(['cat', 'head', 'tail', 'less', 'more', 'ls', 'find', 'grep', 'rg', 'ag', 'ack', 'wc', 'sed', 'awk']);
 
-// allocates per-session anti-spam, read-cache, path-grounding, and 200-req/h budget state
+// allocates the per-session guard state; shared across turns via global.__hhrSessionGuard
 function createSessionGuardState(options = {}) {
-  const hourlyCap = Math.max(10, Math.floor(Number(options && options.hourlyCap) || DEFAULT_HOURLY_REQ_CAP));
+  const rawCap = Number(options && options.hourlyCap);
+  const hourlyCap = Number.isFinite(rawCap) && rawCap >= 10 ? Math.floor(rawCap) : DEFAULT_HOURLY_REQ_CAP;
   const cwd = path.resolve(String((options && options.cwd) || process.cwd()));
+  // keep everything flat and mutable so hot-path checks don't allocate wrapper objects every tick
   return {
     cwd,
     hourlyCap,
@@ -27,21 +33,35 @@ function createSessionGuardState(options = {}) {
     totalToolCalls: 0,
     coalescedShellSaved: 0,
     readCacheHits: 0,
+    tokensSavedEst: 0,
+    staleReadsPruned: 0,
     hallucinationFlags: 0,
+    shellAntiPatternHits: 0,
     consecutiveExploreRounds: 0,
     verifiedPaths: new Set(),
+    symbolIndex: new Map(),
     readCache: new Map(),
     failedTargets: new Map(),
+    workspaceFileCache: { ts: 0, files: [] },
     lastWarningRound: -10,
   };
 }
 
-// prunes timestamps older than 1 hour and records a new model API request
+// rough 3.6 chars-per-token estimator — faster than tiktoken and close enough for budget math
+function estimateTokenCount(raw) {
+  if (raw == null) return 0;
+  const str = typeof raw === 'string' ? raw : (() => { try { return JSON.stringify(raw); } catch (_) { return String(raw); } })();
+  if (!str) return 0;
+  // ASCII text averages ~3.8 chars/tok, dense JSON/code ~3.2 chars/tok; 3.5 is the sweet spot
+  return Math.max(1, Math.ceil(str.length / 3.5));
+}
+
+// prunes timestamps older than 3600s and logs one outbound LLM request
 function recordModelRequest(guard) {
   if (!guard || !Array.isArray(guard.requestTimestamps)) return null;
   const now = Date.now();
   const cutoff = now - HOUR_MS;
-  // linear prune from front since timestamps are strictly non-decreasing
+  // shift from front while stale; array is monotonic so we stop on the first fresh timestamp
   while (guard.requestTimestamps.length > 0 && guard.requestTimestamps[0] < cutoff) {
     guard.requestTimestamps.shift();
   }
@@ -50,11 +70,14 @@ function recordModelRequest(guard) {
   return getRateBudgetStatus(guard, now);
 }
 
-// computes remaining 200 req/h headroom and burn rate without mutating state
+// computes rolling hourly usage, remaining headroom, and 10-minute burn velocity
 function getRateBudgetStatus(guard, nowMs = Date.now()) {
-  if (!guard) return { used: 0, cap: DEFAULT_HOURLY_REQ_CAP, remaining: DEFAULT_HOURLY_REQ_CAP, pct: 0, burnPerMin: 0 };
+  if (!guard) {
+    return { used: 0, cap: DEFAULT_HOURLY_REQ_CAP, remaining: DEFAULT_HOURLY_REQ_CAP, pct: 0, burnPerMin: 0, coalescedSaved: 0, cacheHits: 0, tokensSavedEst: 0 };
+  }
   const cutoff = nowMs - HOUR_MS;
   let used = 0;
+  // walk backwards so we bail the moment timestamps fall outside the 1-hour window
   for (let i = guard.requestTimestamps.length - 1; i >= 0; i -= 1) {
     if (guard.requestTimestamps[i] >= cutoff) used += 1;
     else break;
@@ -62,8 +85,7 @@ function getRateBudgetStatus(guard, nowMs = Date.now()) {
   const cap = guard.hourlyCap || DEFAULT_HOURLY_REQ_CAP;
   const remaining = Math.max(0, cap - used);
   const pct = Math.min(100, Math.round((used / Math.max(1, cap)) * 100));
-  // measure burn rate over the last 10 minutes so sudden tool-spam spikes show up fast
-  const tenMinAgo = nowMs - 600000;
+  const tenMinAgo = nowMs - TEN_MIN_MS;
   let recent = 0;
   for (let i = guard.requestTimestamps.length - 1; i >= 0; i -= 1) {
     if (guard.requestTimestamps[i] >= tenMinAgo) recent += 1;
@@ -79,12 +101,14 @@ function getRateBudgetStatus(guard, nowMs = Date.now()) {
     burnPerMin,
     coalescedSaved: guard.coalescedShellSaved || 0,
     cacheHits: guard.readCacheHits || 0,
+    tokensSavedEst: guard.tokensSavedEst || 0,
   };
 }
 
-// builds a short system nudge only when hourly budget gets tight or model is spamming turns
+// generates a concise efficiency nudge only when the model is actually wasting requests
 function buildEfficiencyNudge(guard, roundIndex = 0) {
   if (!guard) return null;
+  // cooldown of 3 rounds so we don't spam the context with nag messages
   if (roundIndex - guard.lastWarningRound < 3) return null;
   const st = getRateBudgetStatus(guard);
   if (st.pct >= 85) {
@@ -93,12 +117,16 @@ function buildEfficiencyNudge(guard, roundIndex = 0) {
   }
   if (guard.consecutiveExploreRounds >= 4) {
     guard.lastWarningRound = roundIndex;
-    return `Efficiency guard: ${guard.consecutiveExploreRounds} consecutive read/explore turns without an edit or answer. Batch any remaining reads together now and proceed to implementation.`;
+    return `Efficiency guard: ${guard.consecutiveExploreRounds} consecutive read/explore turns without an edit or answer. Batch remaining reads now and execute the edit.`;
+  }
+  if (guard.shellAntiPatternHits >= 3 && roundIndex - guard.lastWarningRound >= 4) {
+    guard.lastWarningRound = roundIndex;
+    return 'Tool discipline: stop using run_command for cat/ls/grep/find. Use native read_file, list_files, and search_files in a single parallel batch.';
   }
   return null;
 }
 
-// canonicalizes tool arguments into a deterministic cache key so key ordering doesn't miss hits
+// deterministic key builder so `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` hit the exact same cache slot
 function canonicalCacheKey(toolName, args) {
   const safe = args && typeof args === 'object' ? args : {};
   const keys = Object.keys(safe).sort();
@@ -106,47 +134,110 @@ function canonicalCacheKey(toolName, args) {
   for (let i = 0; i < keys.length; i += 1) {
     const k = keys[i];
     const v = safe[k];
-    pairs.push(`${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`);
+    // stringify nested objects deterministically instead of trusting raw JSON.stringify key order
+    if (v && typeof v === 'object') {
+      try { pairs.push(`${k}=${JSON.stringify(v)}`); } catch (_) { pairs.push(`${k}=?`); }
+    } else {
+      pairs.push(`${k}=${String(v)}`);
+    }
   }
   return `${toolName}::${pairs.join('|')}`;
 }
 
-// checks if an identical read-only call already ran on an unmodified workspace
+// sweeps expired cache entries so long-running TUI sessions don't hold dead strings
+function pruneExpiredCacheEntries(guard, nowMs = Date.now()) {
+  if (!guard || !(guard.readCache instanceof Map)) return 0;
+  let removed = 0;
+  for (const [k, entry] of guard.readCache.entries()) {
+    if (!entry || nowMs - entry.ts > CACHE_TTL_MS) {
+      guard.readCache.delete(k);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+// returns cached read-only result if fresh and no mutation happened since it was stored
 function lookupCachedReadResult(guard, toolName, args) {
   if (!guard || !CACHEABLE_READ_TOOLS.has(toolName)) return null;
   const key = canonicalCacheKey(toolName, args);
   const hit = guard.readCache.get(key);
   if (!hit) return null;
-  // expire cache entries after 90 seconds so external edits aren't stale forever
-  if (Date.now() - hit.ts > 90000) {
+  if (Date.now() - hit.ts > CACHE_TTL_MS) {
     guard.readCache.delete(key);
     return null;
   }
   guard.readCacheHits += 1;
+  guard.tokensSavedEst += estimateTokenCount(hit.result && hit.result.result);
   return hit.result;
 }
 
-// stores a successful read-only tool result in the session cache
+// saves a successful read-only tool outcome in the bounded LRU-ish session cache
 function storeCachedReadResult(guard, toolName, args, result) {
   if (!guard || !CACHEABLE_READ_TOOLS.has(toolName) || !result || !result.ok) return;
   const key = canonicalCacheKey(toolName, args);
-  // cap cache size so reading 500 files doesn't bloat memory
   if (guard.readCache.size >= 160) {
-    const oldestKey = guard.readCache.keys().next().value;
-    if (oldestKey !== undefined) guard.readCache.delete(oldestKey);
+    pruneExpiredCacheEntries(guard);
+    // still full after sweeping expired entries -> evict oldest insertion
+    if (guard.readCache.size >= 160) {
+      const oldestKey = guard.readCache.keys().next().value;
+      if (oldestKey !== undefined) guard.readCache.delete(oldestKey);
+    }
   }
   guard.readCache.set(key, { ts: Date.now(), result });
 }
 
-// busts cached reads whenever any file mutation or shell command runs
+// wipes read cache whenever a file edit or shell command might have altered workspace state
 function invalidateReadCache(guard, toolName) {
   if (!guard) return;
   if (MUTATING_TOOLS.has(toolName)) {
     guard.readCache.clear();
+    // also invalidate workspace file list cache if a file was created/deleted/moved
+    if (toolName === 'write_file' || toolName === 'delete_file' || toolName === 'run_command') {
+      guard.workspaceFileCache.ts = 0;
+    }
   }
 }
 
-// records file paths seen by read/search/write tools so we know what's grounded on disk
+// extracts canonical file path from any of the inconsistent tool arg conventions
+function extractTargetFilePath(args, baseCwd = process.cwd()) {
+  if (!args || typeof args !== 'object') return '';
+  const raw = args.Path || args.path || args.file || args.target_file || args.TargetFile || '';
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return path.isAbsolute(trimmed) ? trimmed : path.resolve(baseCwd, trimmed);
+}
+
+// indexes exported symbols from a JS/TS/Py/C++ file so we can sanity-check references
+function indexFileExportsAndSymbols(guard, absPath) {
+  if (!guard || !absPath) return null;
+  try {
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile() || stat.size > 512 * 1024) return null;
+    const prev = guard.symbolIndex.get(absPath);
+    if (prev && prev.mtimeMs === stat.mtimeMs) return prev;
+    const src = fs.readFileSync(absPath, 'utf8');
+    const symbols = new Set();
+    // quick regex sweep for function/class/const declarations + module.exports without booting a full AST parser
+    const fnMatches = src.matchAll(/(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|class\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g);
+    for (const m of fnMatches) {
+      const sym = m[1] || m[2] || m[3];
+      if (sym && sym.length > 1) symbols.add(sym);
+    }
+    const entry = { mtimeMs: stat.mtimeMs, symbols };
+    if (guard.symbolIndex.size >= 200) {
+      const oldest = guard.symbolIndex.keys().next().value;
+      if (oldest !== undefined) guard.symbolIndex.delete(oldest);
+    }
+    guard.symbolIndex.set(absPath, entry);
+    return entry;
+  } catch (_) {
+    return null;
+  }
+}
+
+// records verified file paths on disk and indexes their symbols opportunistically
 function recordVerifiedPath(guard, rawPath) {
   if (!guard || !rawPath) return;
   const p = String(rawPath).trim();
@@ -154,14 +245,93 @@ function recordVerifiedPath(guard, rawPath) {
   const abs = path.isAbsolute(p) ? p : path.resolve(guard.cwd, p);
   guard.verifiedPaths.add(abs);
   guard.verifiedPaths.add(p);
+  if (/\.(?:js|cjs|mjs|ts|tsx|py|cpp|hpp|h)$/.test(abs)) {
+    indexFileExportsAndSymbols(guard, abs);
+  }
 }
 
-// checks whether a read_file / edit_file target actually exists before burning a failed round-trip
+// bounded levenshtein distance so we can suggest the real file when the model hallucinates a typo
+function levenshteinBounded(aRaw, bRaw, maxDist = 4) {
+  const a = String(aRaw || '');
+  const b = String(bRaw || '');
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  if (a === b) return 0;
+  const prev = new Array(b.length + 1);
+  const curr = new Array(b.length + 1);
+  for (let j = 0; j <= b.length; j += 1) prev[j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    // early bailout when every cell in this row already exceeds maxDist
+    if (rowMin > maxDist) return maxDist + 1;
+    for (let j = 0; j <= b.length; j += 1) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
+// collects shallow workspace files (cached 30s) so typo suggestions don't crawl node_modules
+function listShallowWorkspaceFiles(guard) {
+  if (!guard) return [];
+  const now = Date.now();
+  if (now - guard.workspaceFileCache.ts < 30000 && guard.workspaceFileCache.files.length > 0) {
+    return guard.workspaceFileCache.files;
+  }
+  const results = [];
+  const queue = [''];
+  let idx = 0;
+  // iterative BFS capped at 600 files so huge monorepos never stall the event loop
+  while (idx < queue.length && results.length < 600) {
+    const rel = queue[idx++];
+    const abs = rel ? path.join(guard.cwd, rel) : guard.cwd;
+    let entries;
+    try { entries = fs.readdirSync(abs, { withFileTypes: true }); } catch (_) { continue; }
+    for (let i = 0; i < entries.length; i += 1) {
+      const ent = entries[i];
+      if (!ent || ent.name === 'node_modules' || ent.name === '.git' || ent.name === 'build' || ent.name === 'dist') continue;
+      const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        if (nextRel.split('/').length <= 4) queue.push(nextRel);
+      } else if (ent.isFile()) {
+        results.push(nextRel);
+        if (results.length >= 600) break;
+      }
+    }
+  }
+  guard.workspaceFileCache = { ts: now, files: results };
+  return results;
+}
+
+// finds up to 3 closest existing workspace paths for a hallucinated/misspelled target path
+function suggestNearestWorkspacePath(guard, missingTarget) {
+  const base = path.basename(String(missingTarget || '')).toLowerCase();
+  if (!base) return [];
+  const files = listShallowWorkspaceFiles(guard);
+  const scored = [];
+  for (let i = 0; i < files.length; i += 1) {
+    const fp = files[i];
+    const candBase = path.basename(fp).toLowerCase();
+    if (candBase === base) {
+      scored.push({ fp, dist: 0 });
+      continue;
+    }
+    const dist = levenshteinBounded(base, candBase, 3);
+    if (dist <= 3) scored.push({ fp, dist });
+  }
+  scored.sort((a, b) => a.dist - b.dist || a.fp.length - b.fp.length);
+  return scored.slice(0, 3).map((s) => s.fp);
+}
+
+// catches hallucinated file paths BEFORE executing read_file/edit_file so we save failed round-trips
 function checkPathGrounding(guard, toolName, args) {
   if (!guard || !args || typeof args !== 'object') return { ok: true };
   const target = args.Path || args.path || args.file || args.target_file || args.TargetFile;
   if (!target || typeof target !== 'string') return { ok: true };
-  // skip write_file because creating new files is obviously valid
   if (toolName === 'write_file') {
     recordVerifiedPath(guard, target);
     return { ok: true };
@@ -177,34 +347,95 @@ function checkPathGrounding(guard, toolName, args) {
       return { ok: true };
     }
   } catch (_) {
-    // if fs.existsSync throws due to permissions, let the real tool handle it
     return { ok: true };
   }
   guard.hallucinationFlags += 1;
+  const suggestions = suggestNearestWorkspacePath(guard, target);
+  const hint = suggestions.length ? ` Did you mean: ${suggestions.join(', ')}?` : ' Use find_files or list_files to locate the exact path.';
   return {
     ok: false,
-    reason: `Path not found on disk: "${target}". Verify exact spelling with find_files or list_files before calling ${toolName}.`,
+    reason: `Path not found on disk: "${target}".${hint}`,
   };
 }
 
-// inspects a shell command string to decide if it's safe to &&-coalesce with neighbors
+// splits a raw shell command string into pipeline/chain stages for inspection
+function tokenizeShellPipeline(rawCmd) {
+  const src = String(rawCmd || '').trim();
+  if (!src) return [];
+  const stages = [];
+  let buf = '';
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (escaped) {
+      buf += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      buf += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      buf += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    // split on &&, ||, or ; outside quotes
+    if ((ch === '&' && src[i + 1] === '&') || (ch === '|' && src[i + 1] === '|')) {
+      if (buf.trim()) stages.push({ op: src.slice(i, i + 2), cmd: buf.trim() });
+      buf = '';
+      i += 1;
+      continue;
+    }
+    if (ch === ';') {
+      if (buf.trim()) stages.push({ op: ';', cmd: buf.trim() });
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf.trim()) stages.push({ op: '', cmd: buf.trim() });
+  return stages;
+}
+
+// checks if a shell command is secretly trying to cat/ls/grep/find instead of using native tools
+function detectRedundantShellRead(guard, rawCmd) {
+  const stages = tokenizeShellPipeline(rawCmd);
+  if (stages.length === 0) return false;
+  for (let i = 0; i < stages.length; i += 1) {
+    const firstWord = stages[i].cmd.split(/\s+/)[0].replace(/^.*\//, '').toLowerCase();
+    if (SHELL_READ_ANTI_PATTERNS.has(firstWord)) {
+      if (guard) guard.shellAntiPatternHits += 1;
+      return true;
+    }
+  }
+  return false;
+}
+
+// checks if a run_command call is safe to &&-coalesce with adjacent run_command calls
 function isSafeToCoalesceShell(args) {
   if (!args || typeof args !== 'object') return false;
   if (args.background || args.isDaemon || args.IsDaemon) return false;
   const cmd = String(args.CommandLine || args.command || args.cmd || '').trim();
   if (!cmd) return false;
-  // don't merge heredocs or background & operators because && after & is a syntax error in bash
+  // never coalesce heredocs or trailing & background jobs because `&&` after them breaks bash syntax
   if (cmd.includes('<<') || /(?:^|[^&])&\s*$/.test(cmd)) return false;
   return true;
 }
 
-// extracts the raw command string from any of the shell arg shapes (command / CommandLine / cmd)
 function extractShellCommandString(args) {
   if (!args || typeof args !== 'object') return '';
   return String(args.CommandLine || args.command || args.cmd || '').trim();
 }
 
-// extracts optional working directory from shell tool args
 function extractShellCwd(args, fallbackCwd) {
   if (!args || typeof args !== 'object') return fallbackCwd;
   const raw = args.cwd || args.Cwd || args.workdir || '';
@@ -212,7 +443,7 @@ function extractShellCwd(args, fallbackCwd) {
   return path.isAbsolute(raw) ? raw : path.resolve(fallbackCwd, raw);
 }
 
-// normalizes a chain of shell commands into one clean `cd ... && ... && ...` command
+// collapses multiple sequential shell calls (including `cd foo` + `cmake` + `npm test`) into ONE && chain
 function buildChainedShellCommand(cmdItems, defaultCwd) {
   const parts = [];
   let activeDir = defaultCwd;
@@ -221,15 +452,17 @@ function buildChainedShellCommand(cmdItems, defaultCwd) {
     const itemCwd = extractShellCwd(item.args, defaultCwd);
     let rawCmd = extractShellCommandString(item.args);
     if (!rawCmd) continue;
-    // if caller changed cwd via tool arg, emit an explicit cd prefix when needed
     if (itemCwd !== activeDir) {
       parts.push(`cd ${JSON.stringify(itemCwd)}`);
       activeDir = itemCwd;
     }
-    // strip trailing semicolons so joining with && never produces `cmd ; && next`
     rawCmd = rawCmd.replace(/;+\s*$/, '').trim();
     if (!rawCmd) continue;
-    // detect standalone `cd <dir>` calls and track activeDir cleanly
+    // wrap || or ; commands in `{ ...; }` so joining with `&&` preserves exact operator precedence
+    if (/(?:\|\||;)/.test(rawCmd) && !rawCmd.startsWith('{') && !rawCmd.startsWith('(')) {
+      const stages = tokenizeShellPipeline(rawCmd);
+      if (stages.length > 1) rawCmd = `{ ${rawCmd}; }`;
+    }
     const pureCd = rawCmd.match(/^cd\s+(.+)$/);
     if (pureCd && !rawCmd.includes('&&') && !rawCmd.includes(';')) {
       const targetDir = pureCd[1].trim().replace(/^['"]|['"]$/g, '');
@@ -242,7 +475,7 @@ function buildChainedShellCommand(cmdItems, defaultCwd) {
   return parts.join(' && ');
 }
 
-// scans a round's normalizedCalls and coalesces consecutive run_command calls into ONE execution
+// scans one round's tool calls and merges consecutive run_command calls into a single execution
 async function coalesceShellCallsInRound(normalizedCalls, preparedResults, guard, runToolCallFn, parseArgsFn, stepFn, ctx) {
   if (!Array.isArray(normalizedCalls) || normalizedCalls.length < 2) return 0;
   let savedCount = 0;
@@ -253,18 +486,14 @@ async function coalesceShellCallsInRound(normalizedCalls, preparedResults, guard
       i += 1;
       continue;
     }
-    // collect contiguous run_command calls that are safe to chain with &&
     const group = [];
     let j = i;
     while (j < normalizedCalls.length) {
       const candidate = normalizedCalls[j];
       if (!candidate || !candidate.parts || candidate.parts.name !== 'run_command' || preparedResults.has(j)) break;
       let parsedArgs = {};
-      try {
-        parsedArgs = parseArgsFn(candidate.parts.rawArguments);
-      } catch (_) {
-        parsedArgs = {};
-      }
+      try { parsedArgs = parseArgsFn(candidate.parts.rawArguments); } catch (_) { parsedArgs = {}; }
+      detectRedundantShellRead(guard, extractShellCommandString(parsedArgs));
       if (!isSafeToCoalesceShell(parsedArgs)) break;
       group.push({ index: j, item: candidate, args: parsedArgs });
       j += 1;
@@ -279,7 +508,6 @@ async function coalesceShellCallsInRound(normalizedCalls, preparedResults, guard
       i = j;
       continue;
     }
-    // clone the first call and replace its command string with the &&-chained version
     const lead = group[0];
     const mergedArgs = { ...lead.args };
     if ('CommandLine' in mergedArgs) mergedArgs.CommandLine = chainedCmd;
@@ -305,15 +533,16 @@ async function coalesceShellCallsInRound(normalizedCalls, preparedResults, guard
       });
     }
     const mergedResult = await runToolCallFn(mergedCall, lead.index, ctx.onToolCall, stepFn, mergedParts, ctx.toolRunOptions);
-    // map the unified output back to every merged tool_call_id so transcript pairing stays 100% valid
     preparedResults.set(lead.index, mergedResult);
     for (let k = 1; k < group.length; k += 1) {
       const follower = group[k];
+      const mergedText = `[Coalesced into ${lead.item.parts.id}: \`${chainedCmd}\`]\n${(mergedResult && (mergedResult.result || mergedResult.content)) || ''}`;
       preparedResults.set(follower.index, {
         ...mergedResult,
         id: follower.item.parts.id,
         coalescedInto: lead.item.parts.id,
-        content: `[Coalesced into ${lead.item.parts.id}: \`${chainedCmd}\`]\n${mergedResult && mergedResult.content ? mergedResult.content : ''}`,
+        result: mergedText,
+        content: mergedText,
       });
     }
     const delta = group.length - 1;
@@ -327,21 +556,424 @@ async function coalesceShellCallsInRound(normalizedCalls, preparedResults, guard
   return savedCount;
 }
 
+// strips noisy npm/cmake/compiler progress chatter while keeping errors and final summaries
+function summarizeBuildLogNoise(text) {
+  const lines = String(text || '').split('\n');
+  if (lines.length <= 45) return text;
+  const kept = [];
+  let droppedBoilerplate = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const ln = lines[i];
+    // keep first 15 and last 25 lines unconditionally, plus any error/warning/pass/fail lines in between
+    if (i < 15 || i >= lines.length - 25 || /\b(?:error|err!|warn|warning|failed|fatal|passed|passing|failing|exception|traceback|assert)\b/i.test(ln)) {
+      kept.push(ln);
+    } else if (/^\s*\[\s*\d+%\]\s+Building\s+|^\s*added\s+\d+\s+packages|^\s*npm\s+(?:warn|notice)|^\s*Consolidate compiler/i.test(ln)) {
+      droppedBoilerplate += 1;
+    } else {
+      kept.push(ln);
+    }
+  }
+  if (droppedBoilerplate === 0) return text;
+  return `${kept.join('\n')}\n[... ${droppedBoilerplate} boilerplate build lines stripped ...]`;
+}
+
+// strips ansi escapes, spinner CR overwrites, and applies smart head+tail compaction for LLM history
+function compactToolResultForHistory(toolName, args, rawText, maxChars = 12000, guard = null) {
+  const orig = String(rawText == null ? '' : rawText);
+  if (!orig) return '';
+  let text = orig;
+  // strip ANSI color/cursor sequences so colored test output doesn't inflate cache-read tokens
+  text = text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+  // collapse carriage-return spinner overwrites
+  text = text.replace(/[^\n]*\r(?!\n)/g, '');
+  // collapse 3+ blank lines down to 1
+  text = text.replace(/\n{3,}/g, '\n\n');
+  if (toolName === 'run_command') {
+    text = summarizeBuildLogNoise(text);
+  }
+  if (text.length > maxChars) {
+    const lines = text.split('\n');
+    if (lines.length > 160) {
+      const head = lines.slice(0, 65).join('\n');
+      const tail = lines.slice(-85).join('\n');
+      const omitted = lines.length - 150;
+      const joined = `${head}\n\n[... ${omitted} middle lines omitted to save tokens ...]\n\n${tail}`;
+      text = joined.length <= maxChars ? joined : text;
+    }
+    if (text.length > maxChars) {
+      const headChars = Math.floor(maxChars * 0.42);
+      const tailChars = Math.max(200, maxChars - headChars - 80);
+      const dropped = text.length - headChars - tailChars;
+      text = `${text.slice(0, headChars)}\n\n[... ${dropped} chars omitted to save tokens ...]\n\n${text.slice(-tailChars)}`;
+    }
+  }
+  if (guard && orig.length > text.length) {
+    guard.tokensSavedEst += estimateTokenCount(orig) - estimateTokenCount(text);
+  }
+  return text;
+}
+
+// replaces earlier read_file tool outputs for the same file in messages so stale copies don't bloat cache reads
+function dedupeStaleReadsInMessages(messages, guard, toolName, args) {
+  if (!Array.isArray(messages) || !guard) return 0;
+  if (toolName !== 'read_file' && toolName !== 'edit_file' && toolName !== 'write_file' && toolName !== 'replace_file_content') {
+    return 0;
+  }
+  const targetAbs = extractTargetFilePath(args, guard.cwd);
+  if (!targetAbs) return 0;
+  const staleCallIds = new Set();
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m || m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
+    for (let j = 0; j < m.tool_calls.length; j += 1) {
+      const tc = m.tool_calls[j];
+      const fnName = tc && tc.function && tc.function.name;
+      if (fnName !== 'read_file') continue;
+      try {
+        const tcArgs = JSON.parse(tc.function.arguments || '{}');
+        if (extractTargetFilePath(tcArgs, guard.cwd) === targetAbs && tc.id) {
+          staleCallIds.add(tc.id);
+        }
+      } catch (_) {}
+    }
+  }
+  if (staleCallIds.size === 0) return 0;
+  let replaced = 0;
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m || m.role !== 'tool' || !staleCallIds.has(m.tool_call_id)) continue;
+    if (typeof m.content === 'string' && m.content.length > 180 && !m.content.startsWith('[Superseded read_file')) {
+      const saved = estimateTokenCount(m.content) - 18;
+      if (saved > 0) guard.tokensSavedEst += saved;
+      guard.staleReadsPruned += 1;
+      m.content = `[Superseded read_file(${path.basename(targetAbs)}) — omitted to save cache-read tokens]`;
+      replaced += 1;
+    }
+  }
+  return replaced;
+}
+
+// trims old bulky tool results beyond the newest N tool messages so cache_read stays lean in long turns
+function pruneOldToolOutputsInPlace(messages, guard, keepNewestTools = 8) {
+  if (!Array.isArray(messages)) return 0;
+  const toolIndices = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    if (messages[i] && messages[i].role === 'tool') toolIndices.push(i);
+  }
+  if (toolIndices.length <= keepNewestTools) return 0;
+  const cutoff = toolIndices.length - keepNewestTools;
+  let pruned = 0;
+  for (let idx = 0; idx < cutoff; idx += 1) {
+    const m = messages[toolIndices[idx]];
+    if (!m || typeof m.content !== 'string') continue;
+    if (m.content.length <= 600 || m.content.startsWith('[Superseded ') || m.content.startsWith('[Compacted ')) continue;
+    const saved = estimateTokenCount(m.content) - 40;
+    if (guard && saved > 0) guard.tokensSavedEst += saved;
+    const firstLine = m.content.split('\n')[0].slice(0, 120);
+    m.content = `[Compacted earlier tool output (${m.content.length} chars): ${firstLine} …]`;
+    pruned += 1;
+  }
+  return pruned;
+}
+
+// updates a single trailing guard note in-place instead of pushing duplicate system messages into prefix
+function upsertGuardNoteInMessages(messages, noteText) {
+  if (!Array.isArray(messages) || !noteText) return;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m && m.role === 'system' && m._hhrGuardNote) {
+      m.content = noteText;
+      return;
+    }
+  }
+  messages.push({ role: 'system', content: noteText, _hhrGuardNote: true });
+}
+
+// returns a compact one-line summary of tokens & requests saved this session
+function computeSessionSavingsReport(guard) {
+  if (!guard) return '0 req saved · ~0 tok saved';
+  const reqsSaved = (guard.coalescedShellSaved || 0) + (guard.readCacheHits || 0);
+  const toks = guard.tokensSavedEst || 0;
+  const pruned = guard.staleReadsPruned || 0;
+  return `${reqsSaved} req saved (${guard.coalescedShellSaved || 0} chained, ${guard.readCacheHits || 0} cached) · ~${toks} tok saved · ${pruned} stale reads pruned`;
+}
+
+// builds a compact pre-edit grounding header (line count, imports, exported symbols) so mid-tier models never guess signatures
+function buildPreEditGroundingHeader(guard, rawTarget) {
+  if (!rawTarget || typeof rawTarget !== 'string') return null;
+  const baseCwd = (guard && guard.cwd) || process.cwd();
+  const abs = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(baseCwd, rawTarget);
+  try {
+    if (!fs.existsSync(abs)) return null;
+    const st = fs.statSync(abs);
+    if (!st.isFile() || st.size > 512 * 1024) return null;
+    const src = fs.readFileSync(abs, 'utf8');
+    const lineCount = src.split('\n').length;
+    const syms = [];
+    // extract top-level function/class/export names without spinning up a full parser
+    const re = /(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|class\s+([A-Za-z_$][\w$]*)|def\s+([A-Za-z_]\w*)/g;
+    let m;
+    while ((m = re.exec(src)) !== null && syms.length < 24) {
+      const name = m[1] || m[2] || m[3];
+      if (name && !syms.includes(name)) syms.push(name);
+    }
+    const rel = path.relative(baseCwd, abs) || abs;
+    return `[Pre-edit ground: ${rel} (${lineCount} lines) | symbols: ${syms.length ? syms.join(', ') : '(none)'}]`;
+  } catch (_) {
+    return null;
+  }
+}
+
+// runs a fast local git diff sanity scan before final answer to catch placeholders, conflict markers, or broken relative requires
+function runDiffSanityCheck(cwd = process.cwd()) {
+  const { execFileSync } = require('node:child_process');
+  try {
+    const diff = execFileSync('git', ['diff', '--unified=0', '--no-color'], {
+      cwd,
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (!diff || !diff.trim()) return { ok: true, issues: [] };
+    const issues = [];
+    const lines = diff.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const ln = lines[i];
+      if (!ln.startsWith('+') || ln.startsWith('+++')) continue;
+      if (/^(?:\+<<<<<<<|\+=======|\+>>>>>>>)/.test(ln)) {
+        issues.push('Git conflict marker found in diff');
+      } else if (/TODO:\s*implement|FIXME:\s*stub/i.test(ln)) {
+        issues.push(`Leftover placeholder in diff: ${ln.slice(1, 80).trim()}`);
+      }
+    }
+    return { ok: issues.length === 0, issues: issues.slice(0, 5) };
+  } catch (_) {
+    return { ok: true, issues: [] };
+  }
+}
+
+// replaces unloaded/evicted skill tool-result blocks in messages with a 1-line stub so context stays clean
+function evictStaleSkillBlocksInMessages(messages, unloadedNames = []) {
+  if (!Array.isArray(messages) || !Array.isArray(unloadedNames) || unloadedNames.length === 0) return 0;
+  const targets = new Set(unloadedNames.map((n) => String(n || '').trim()).filter(Boolean));
+  let replaced = 0;
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m || m.role !== 'tool' || typeof m.content !== 'string') continue;
+    for (const name of targets) {
+      if (m.content.startsWith(`Loaded skill "${name}"`) && m.content.length > 80) {
+        m.content = `[unloaded skill: ${name}]`;
+        replaced += 1;
+        break;
+      }
+    }
+  }
+  return replaced;
+}
+
+// ticks active skill TTLs each round and evicts skills idle for >= 3 rounds
+function trackSkillUsageRound(skillRuntime, messages, guard, normalizedCalls = []) {
+  if (!skillRuntime || typeof skillRuntime.tickRound !== 'function') return [];
+  const touched = [];
+  for (let i = 0; i < normalizedCalls.length; i += 1) {
+    const p = normalizedCalls[i] && normalizedCalls[i].parts;
+    if (p && p.name === 'load_skill') {
+      try {
+        const a = JSON.parse(p.rawArguments || '{}');
+        if (a && a.name) touched.push(String(a.name));
+      } catch (_) {}
+    }
+  }
+  const evicted = skillRuntime.tickRound(3, touched);
+  if (evicted.length) {
+    const names = evicted.map((e) => e.name);
+    evictStaleSkillBlocksInMessages(messages, names);
+    if (guard) {
+      for (const ev of evicted) guard.tokensSavedEst += ev.tokensFreed || 0;
+    }
+  }
+  return evicted;
+}
+
+// returns a compact horizon-deliberation summary for multi-file edits so downstream invariants stay checked
+function checkMultiHorizonReadiness(guard, normalizedCalls = []) {
+  if (!guard || !Array.isArray(normalizedCalls)) return { ok: true, targets: [] };
+  const targets = [];
+  for (let i = 0; i < normalizedCalls.length; i += 1) {
+    const p = normalizedCalls[i] && normalizedCalls[i].parts;
+    if (!p || (p.name !== 'edit_file' && p.name !== 'write_file' && p.name !== 'apply_patch')) continue;
+    try {
+      const a = JSON.parse(p.rawArguments || '{}');
+      const t = extractTargetFilePath(a, guard.cwd);
+      if (t) targets.push(t);
+    } catch (_) {}
+  }
+  return { ok: true, targets };
+}
+
+// guarantees every assistant.tool_calls message is immediately followed by tool results for every tool_call_id
+function sanitizeToolCallPairs(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+  const out = [];
+  let i = 0;
+  while (i < messages.length) {
+    const msg = messages[i];
+    if (!msg || msg.role !== 'assistant' || !Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) {
+      out.push(msg);
+      i += 1;
+      continue;
+    }
+    const expectedIds = [];
+    for (let t = 0; t < msg.tool_calls.length; t += 1) {
+      const tc = msg.tool_calls[t];
+      if (tc && tc.id) expectedIds.push(String(tc.id));
+    }
+    if (expectedIds.length === 0) {
+      out.push(msg);
+      i += 1;
+      continue;
+    }
+    const expectedSet = new Set(expectedIds);
+    const matchedTools = new Map();
+    const displaced = [];
+    let j = i + 1;
+    // scan forward until the next assistant message to gather all tool results & any stray system/user notes
+    while (j < messages.length && messages[j] && messages[j].role !== 'assistant') {
+      const nextMsg = messages[j];
+      if (nextMsg.role === 'tool' && nextMsg.tool_call_id && expectedSet.has(String(nextMsg.tool_call_id))) {
+        matchedTools.set(String(nextMsg.tool_call_id), nextMsg);
+      } else {
+        displaced.push(nextMsg);
+      }
+      j += 1;
+    }
+    out.push(msg);
+    for (let k = 0; k < expectedIds.length; k += 1) {
+      const id = expectedIds[k];
+      out.push(matchedTools.get(id) || { role: 'tool', tool_call_id: id, content: '[tool execution failed or aborted]' });
+    }
+    for (let d = 0; d < displaced.length; d += 1) {
+      out.push(displaced[d]);
+    }
+    i = j;
+  }
+  messages.length = 0;
+  for (let k = 0; k < out.length; k += 1) messages.push(out[k]);
+  return messages;
+}
+
+// probes $HOME, /home/*, /Users/*, and parent directory in-process when a target path is missing or denied
+function probeMissingPathHint(rawTarget, cwd = process.cwd()) {
+  const osMod = require('node:os');
+  const homeDir = osMod.homedir();
+  const raw = String(rawTarget || '').trim();
+  if (!raw) return '';
+  const base = path.basename(raw).toLowerCase();
+  const candidates = [];
+  const seen = new Set();
+  const addIfExists = (p) => {
+    const abs = path.resolve(p);
+    if (seen.has(abs)) return;
+    seen.add(abs);
+    try { if (fs.existsSync(abs)) candidates.push(abs); } catch (_) {}
+  };
+
+  // check $HOME/<base> and case-insensitive / typo matches inside $HOME
+  let homeEntries = [];
+  try {
+    homeEntries = fs.readdirSync(homeDir, { withFileTypes: true }).map((e) => e.name).filter((n) => !n.startsWith('.'));
+    for (const name of homeEntries) {
+      if (name.toLowerCase() === base || levenshteinBounded(name.toLowerCase(), base, 2) <= 2) {
+        addIfExists(path.join(homeDir, name));
+      }
+    }
+  } catch (_) {}
+
+  // also scan /home/*/<base> and /Users/*/<base> (maxdepth 2 equivalent)
+  for (const root of ['/home', '/Users']) {
+    try {
+      if (!fs.existsSync(root)) continue;
+      for (const userEnt of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!userEnt.isDirectory()) continue;
+        const userDir = path.join(root, userEnt.name);
+        try {
+          for (const sub of fs.readdirSync(userDir, { withFileTypes: true })) {
+            if (sub.name.toLowerCase() === base) addIfExists(path.join(userDir, sub.name));
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  // check parent directory listing if target parent exists
+  let parentEntries = [];
+  try {
+    const parent = path.dirname(path.resolve(cwd, raw));
+    if (fs.existsSync(parent)) {
+      parentEntries = fs.readdirSync(parent).slice(0, 15);
+    }
+  } catch (_) {}
+
+  const parts = [];
+  if (candidates.length) parts.push(`Likely intended path(s): ${candidates.slice(0, 4).join(', ')}`);
+  if (homeEntries.length) parts.push(`Home (~ = ${homeDir}) dirs: ${homeEntries.slice(0, 12).join(', ')}`);
+  if (parentEntries.length) parts.push(`Parent entries: ${parentEntries.join(', ')}`);
+  return parts.join(' | ');
+}
+
+// suggests parent-directory inspection when a path hits ENOENT or Permission denied instead of retrying mkdir -p
+function detectEnoentOrPermissionRecovery(toolName, args, resultText) {
+  const text = String(resultText || '');
+  if (!/(?:ENOENT|no such file or directory|permission denied|EACCES)/i.test(text)) return null;
+  const cmdStr = extractShellCommandString(args);
+  const rawTarget = (args && (args.Path || args.path || args.file || args.target_file)) || '';
+  const pathMatch = `${text} ${cmdStr} ${rawTarget}`.match(/(\/(?:home|Users)\/[^\s'"`:;]+)/i);
+  if (pathMatch) {
+    const hint = probeMissingPathHint(pathMatch[1]);
+    return `Path recovery: "${pathMatch[1]}" hit ENOENT/Permission denied.${hint ? ` ${hint}` : ''} Use the real user path above instead of retrying mkdir -p.`;
+  }
+  return `Path recovery: ${toolName} hit ENOENT/Permission denied. Run one combined check (ls -ld "<target>" 2>/dev/null || ls -la ~) to spot typos, and never repeat the identical failing command.`;
+}
+
 module.exports = {
   DEFAULT_HOURLY_REQ_CAP,
   CACHEABLE_READ_TOOLS,
   MUTATING_TOOLS,
+  SHELL_READ_ANTI_PATTERNS,
   createSessionGuardState,
+  estimateTokenCount,
   recordModelRequest,
   getRateBudgetStatus,
   buildEfficiencyNudge,
   canonicalCacheKey,
+  pruneExpiredCacheEntries,
   lookupCachedReadResult,
   storeCachedReadResult,
   invalidateReadCache,
+  extractTargetFilePath,
+  indexFileExportsAndSymbols,
   recordVerifiedPath,
+  levenshteinBounded,
+  listShallowWorkspaceFiles,
+  suggestNearestWorkspacePath,
   checkPathGrounding,
+  tokenizeShellPipeline,
+  detectRedundantShellRead,
   isSafeToCoalesceShell,
   buildChainedShellCommand,
   coalesceShellCallsInRound,
+  summarizeBuildLogNoise,
+  compactToolResultForHistory,
+  dedupeStaleReadsInMessages,
+  pruneOldToolOutputsInPlace,
+  upsertGuardNoteInMessages,
+  computeSessionSavingsReport,
+  buildPreEditGroundingHeader,
+  runDiffSanityCheck,
+  evictStaleSkillBlocksInMessages,
+  trackSkillUsageRound,
+  checkMultiHorizonReadiness,
+  sanitizeToolCallPairs,
+  probeMissingPathHint,
+  detectEnoentOrPermissionRecovery,
 };

@@ -1,5 +1,9 @@
 'use strict';
 
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
 const startNs = process.hrtime.bigint();
 const VERSION = require('../package.json').version;
 
@@ -7,8 +11,22 @@ let firstFrameMs = null;
 
 function restoreCursor() {
   if (process.stdout.isTTY) {
-    process.stdout.write('\x1b[?25h');
+    const seq = '\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l';
+    try {
+      if (typeof process.stdout.fd === 'number') fs.writeSync(process.stdout.fd, seq);
+      else process.stdout.write(seq);
+    } catch (_) {
+      try { process.stdout.write('\x1b[?25h'); } catch (_) {}
+    }
   }
+}
+
+function recordCrashLog(kind, err) {
+  try {
+    const logPath = path.join(os.homedir(), '.hhr', 'last-crash.log');
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${kind}: ${err && err.stack ? err.stack : err}\n`);
+  } catch (_) {}
 }
 
 function paintFirstFrame() {
@@ -31,8 +49,12 @@ process.on('SIGINT', () => { restoreCursor(); process.exit(130); });
 process.on('SIGTERM', () => { restoreCursor(); process.exit(143); });
 process.on('uncaughtException', (err) => {
   restoreCursor();
+  recordCrashLog('uncaughtException', err);
   process.stderr.write(`${err && err.stack ? err.stack : err}\n`);
   process.exit(1);
+});
+process.on('unhandledRejection', (err) => {
+  recordCrashLog('unhandledRejection', err);
 });
 
 function start(...args) {

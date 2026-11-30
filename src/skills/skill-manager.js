@@ -36,9 +36,10 @@ function resolveSkillEntry(name, { cwd = process.cwd() } = {}) {
  * Per-turn / per-session dynamic skill runtime supporting on-demand loading
  * and explicit unloading so only relevant skill guidance occupies context.
  */
-function createSkillRuntime({ cwd = process.cwd(), maxActive = 4 } = {}) {
+function createSkillRuntime({ cwd = process.cwd(), maxActive = 2 } = {}) {
   const active = new Map();
-  const limit = Math.max(1, Math.floor(Number(maxActive) || 4));
+  const limit = Math.max(1, Math.min(2, Math.floor(Number(maxActive) || 2)));
+  const stats = { loads: 0, unloads: 0, autoEvictions: 0, tokensReclaimed: 0 };
 
   function activeList() {
     return Array.from(active.values()).map((entry) => ({
@@ -48,6 +49,7 @@ function createSkillRuntime({ cwd = process.cwd(), maxActive = 4 } = {}) {
       reason: entry.reason,
       estimatedTokens: entry.estimatedTokens,
       loadedAt: entry.loadedAt,
+      idleRounds: entry.idleRounds || 0,
     }));
   }
 
@@ -130,9 +132,16 @@ function createSkillRuntime({ cwd = process.cwd(), maxActive = 4 } = {}) {
       reason: String(reason || '').trim(),
       estimatedTokens: est,
       loadedAt: Date.now(),
+      idleRounds: 0,
       body,
     };
     active.set(entry.name, record);
+    stats.loads += 1;
+    for (const ev of evicted) {
+      stats.unloads += 1;
+      stats.autoEvictions += 1;
+      stats.tokensReclaimed += ev.tokensFreed || 0;
+    }
 
     return {
       ok: true,
@@ -170,6 +179,8 @@ function createSkillRuntime({ cwd = process.cwd(), maxActive = 4 } = {}) {
       };
     }
     active.delete(key);
+    stats.unloads += 1;
+    stats.tokensReclaimed += existing.estimatedTokens || 0;
     return {
       ok: true,
       action: 'unload',
@@ -178,6 +189,55 @@ function createSkillRuntime({ cwd = process.cwd(), maxActive = 4 } = {}) {
       tokensFreed: existing.estimatedTokens,
       activeSkills: activeList(),
       content: `Unloaded skill "${existing.name}" (reclaimed ~${existing.estimatedTokens} context tokens).${summary ? ` Notes: ${summary}` : ''}`,
+    };
+  }
+
+  function tickRound(ttlRounds = 3, touchedNames = []) {
+    const touched = new Set(Array.isArray(touchedNames) ? touchedNames : []);
+    const evicted = [];
+    for (const [key, rec] of active.entries()) {
+      if (touched.has(key)) {
+        rec.idleRounds = 0;
+        continue;
+      }
+      rec.idleRounds = (rec.idleRounds || 0) + 1;
+      if (rec.idleRounds >= ttlRounds) {
+        active.delete(key);
+        stats.unloads += 1;
+        stats.autoEvictions += 1;
+        stats.tokensReclaimed += rec.estimatedTokens || 0;
+        evicted.push({ name: rec.name, tokensFreed: rec.estimatedTokens || 0 });
+      }
+    }
+    return evicted;
+  }
+
+  function matchForIntent(text) {
+    const q = String(text || '').toLowerCase();
+    if (!q) return [];
+    const catalog = listCatalog();
+    const hits = [];
+    for (const entry of catalog) {
+      if (entry.loaded) continue;
+      const nameTok = entry.name.toLowerCase().replace(/[-_]/g, ' ');
+      const words = `${nameTok} ${String(entry.description || '').toLowerCase()}`.split(/\W+/).filter((w) => w.length >= 4);
+      let score = 0;
+      if (q.includes(entry.name.toLowerCase())) score += 5;
+      for (const w of words) {
+        if (q.includes(w)) score += 1;
+      }
+      if (score >= 3) hits.push({ name: entry.name, score });
+    }
+    hits.sort((a, b) => b.score - a.score);
+    return hits.slice(0, 1).map((h) => h.name);
+  }
+
+  function getStats() {
+    return {
+      ...stats,
+      activeCount: active.size,
+      activeNames: Array.from(active.keys()),
+      activeTokens: Array.from(active.values()).reduce((sum, s) => sum + (s.estimatedTokens || 0), 0),
     };
   }
 
@@ -196,6 +256,9 @@ function createSkillRuntime({ cwd = process.cwd(), maxActive = 4 } = {}) {
   return {
     load,
     unload,
+    tickRound,
+    matchForIntent,
+    getStats,
     activeList,
     listCatalog,
     formatCatalogPrompt,

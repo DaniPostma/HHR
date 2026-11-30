@@ -4,7 +4,7 @@
 
 <br />
 
-![Version](https://img.shields.io/badge/v3.5.0-d97757?style=flat-square)
+![Version](https://img.shields.io/badge/v4.0.0-38bdf8?style=flat-square)
 ![Node](https://img.shields.io/badge/Node-%3E%3D18-339933?style=flat-square&logo=nodedotjs&logoColor=white)
 ![C++20](https://img.shields.io/badge/C%2B%2B20-hhr--studio-00599C?style=flat-square&logo=cplusplus&logoColor=white)
 ![OS](https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-111827?style=flat-square)
@@ -15,6 +15,20 @@
 Terminal coding agent, multi-provider orchestrator, and native C++20 studio (`hhr-studio`).
 
 Built around a 60fps multi-session TUI, journaled atomic multi-file edits, AST/JSON repair, LSP multiplexing, hybrid BM25 + fuzzy code search, and checkpointed workflows.
+
+## Hyper-Horizon-Reasoning (HHR)
+
+**HHR** stands for **Hyper-Horizon-Reasoning** — its default baseline architecture where every request automatically reasons across three horizons before executing write or shell tools:
+
+1. **Immediate impact** — exact target files, symbols, and call sites.
+2. **Downstream ripple effects** — imports/exports, state and cache invariants, CLI flags, tests, and edge cases.
+3. **Failure-mode pre-mortem** — what could break and the minimal verification command that proves correctness.
+
+Core harness capabilities built into the default loop:
+- **Ephemeral Prompt Caching & Token Compaction** — cache-control breakpoints on system/tools/turn boundaries, ANSI/log stripping, head+tail truncation, and automatic deduplication of superseded file reads.
+- **`200 req/h` Anti-Spam & `&&` Command Coalescing** — merges consecutive shell calls into a single chained execution, caches unchanged reads, and grounds file paths/symbols before edits.
+- **Progressive Skill Mounting & TTL Eviction** — keeps a compact metadata index in the stable prompt, mounts up to 2 active skills on demand (`load_skill`), and evicts idle or unloaded skills (`unload_skill`) back to 1-line stubs.
+- **Auto-Verify on Write & Diff Self-Review** — runs fast syntax checks (`node --check`, `py_compile`, JSON validation) inside `edit_file`/`write_file` and performs an in-loop `git diff` sanity check before finalizing.
 
 > Built this locally over ~3 weeks before pushing it here. Used to have ~60 repos before my old GitHub account got suspended for pushing too many commits — fresh account, back at it, and starting with HHR.
 >

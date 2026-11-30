@@ -48,6 +48,7 @@ const {
 } = require('./agent-guards');
 
 const {
+  plannerFactory,
   normalizePlan,
   planSupportsGraph,
   requestPlan,
@@ -104,14 +105,17 @@ const { runToolCall } = createToolRunner((opts) => runTurn(opts));
 // helpers & orchestration extracted to ./agent-guards, ./agent-workflow, ./agent-tools
 // runTurnCore starts below
 async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall, model, provider,
-  systemExtra = null, customSystemPrompt = '', customSystemPromptName = '', persona = '',
+  systemExtra = null, customSystemPrompt = '', customSystemPromptName = '', systemPromptOverride = '', persona = '',
   mode = 'build', thinkingLevel = null, deepCritique = false,
   toolsOverride, subagentMode = false, readOnlyMode = false, allowSubagents = true, onUsage, maxToolCalls = MAX_TOOL_CALLS,
   maxToolRounds = MAX_TOOL_ROUNDS, subagentBudget = { remaining: MAX_SUBAGENTS }, signal,
   orchestratedStep = false, orchestratedReadOnly = false, workflowPlan = null }) {
   const skillRuntime = !subagentMode && skillManagerModule
-    ? skillManagerModule.createSkillRuntime({ cwd: process.cwd(), maxActive: 4 })
+    ? skillManagerModule.createSkillRuntime({ cwd: process.cwd(), maxActive: 2 })
     : null;
+  if (skillRuntime) global.__hhrSkillRuntime = skillRuntime;
+  let diffSanityChecked = false;
+  const preGroundedPaths = new Set();
   const skillSlotMsgs = new WeakSet();
   const syncActiveSkillsSlot = (msgList) => {
     if (!skillRuntime || !Array.isArray(msgList)) return;
@@ -190,7 +194,9 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
       const messages = [
         {
           role: 'system',
-          content: [
+          content: (systemPromptOverride && String(systemPromptOverride).trim())
+            ? String(systemPromptOverride).trim()
+            : [
             persona === 'offense'
               ? 'You are HHR-OFFENSE, an authorized adversarial-mindset application security auditor and workspace defense specialist running inside the HHR-OFFENSE terminal and workbench. Never introduce yourself as Flint or a generic software engineer — you are HHR-OFFENSE. You are direct, terse, and practical: trace authentication, injection sinks, SSRF, path canonicalization, exposed ports, secret leaks, race windows, and diff/dependency blast radius with exact file:line citations, severity ordering, and verified hardening patches. Treat the user request as a strict scope boundary: audit and modify only authorized targets in scope.'
               : 'You are hhr, a senior software engineer working in the user\'s terminal — the user\'s terminal-based engineer. You are direct, terse, and practical: short declarative sentences, no filler, no hedging, no restating the request. You ship working code, not plans. Treat the user request as a strict scope boundary, including when Full access is enabled: it defines the files and data you may touch, nothing more.',
@@ -227,6 +233,26 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
             'Code change discipline: never commit changes — no git commit, push, branch, or stash — unless the user explicitly asked. INSPECT BEFORE EDIT: always read the relevant files and surrounding context (callers, tests, conventions) before changing anything; never guess file contents or edit blind. Match the existing code style of each file exactly — indentation, naming, module system, quoting, comment density. Prefer the smallest change that solves the problem; change only the files and data the request needs, preserve surrounding behavior and user-authored content, never delete, overwrite, reset, clean, or broadly reformat unrelated code, and before any destructive or irreversible action confirm the user explicitly requested that exact action and target (Full access and prior approvals do not expand the task scope). No placeholder code — no "TODO: implement", no stubs, no half-finished refactors: complete every change you start. Do not add error handling, defensive checks, comments, or extra features unless the request asks for them.',
             // System prompt (2.1): answer-first + web research.
             'Answer first: when the user asks a question (why/what/how/is/does...), ANSWER it directly in your first reply before starting any other work, then continue with the task if one was given. For anything outside this repo that you cannot be sure of from memory — product or model availability, versions, release news, third-party docs, error messages — call web_search first (then fetch_url on the best result) and answer from what you found, citing the URLs. Never reply "I do not know" or "I won\'t guess" about such a topic without searching; if the search fails or is blocked, say exactly that and give your best-effort answer clearly labelled as unverified.',
+            // System prompt: runtime environment & path-intent typo decoding (prevents blind mkdir on /home/Downloads etc.)
+            (() => {
+              const homeDir = os.homedir();
+              let username = 'user';
+              try { username = os.userInfo().username || path.basename(homeDir) || 'user'; } catch (_) {}
+              let sysHostBlock = '';
+              try {
+                const spPath = path.join(__dirname, 'prompts', 'sys-prompt.md');
+                if (require('node:fs').existsSync(spPath)) {
+                  const rawSp = require('node:fs').readFileSync(spPath, 'utf8');
+                  const m = rawSp.match(/<!--\s*HHR_USER_SPECS_START\s*-->([\s\S]*?)<!--\s*HHR_USER_SPECS_END\s*-->/)
+                    || rawSp.match(/<!--\s*HHR_HOST_ENV_START\s*-->([\s\S]*?)<!--\s*HHR_HOST_ENV_END\s*-->/);
+                  if (m && m[1] && !/\{\{(?:SPEC|HOST)_[A-Z_]+\}\}/.test(m[1])) sysHostBlock = m[1].trim();
+                }
+              } catch (_) {}
+              const baseEnv = `Runtime Environment: user=${username}, home=${homeDir}, shell=${process.env.SHELL || 'sh'}, cwd=${process.cwd()}, os=${process.platform}/${process.arch}. Intent & Typo Path Decoding: Before calling ANY tool on a user-supplied path, check whether it looks like a missing username segment or typo (e.g. "/home/Downloads" when home is "${homeDir}", or "/Users/Desktop" on macOS) — decode what the user meant and verify/use "${homeDir}/Downloads" on the FIRST step instead of failing on root-owned "/home/...".`;
+              return sysHostBlock ? `${sysHostBlock}\n${baseEnv}` : baseEnv;
+            })(),
+            // System prompt: default Hyper-Horizon-Reasoning (HHR) baseline on every request.
+            'Hyper-Horizon-Reasoning (HHR) Baseline: On EVERY non-greeting task, think deeply and thoroughly across three horizons before running write or shell tools — (1) Immediate impact: exact target files, symbols, layout/visual hierarchy, and call sites; (2) Downstream ripple effects: imports, exports, state/cache invariants, CLI flags, UX edge cases, and tests; (3) Failure-mode pre-mortem: what could break, look broken, or miss the user\'s quality bar, and the verification command that proves it works. For greenfield/UI apps, design a cohesive color palette, typography, spacing, responsiveness, and interactive polish inside your internal reasoning before writing code. Never rush with a 1-line stub thought. Keep your final response to the user crisp and direct.',
             // System prompt: tool policy + zero command spam + 200 req/h budget discipline.
             'Tool policy & 200 req/h command discipline: THINK BEFORE RUNNING TOOLS — pick the single minimal parallel batch that gets all needed context in ONE round so every API request counts. Direct shell requests: execute in ONE run_command call — NEVER run redundant ps/pgrep/lsof/ls pre-checks first. NEVER emit separate run_command calls for `cd dir` then `cmake`/`build`/`npm test`; ALWAYS chain multi-step shell flows in ONE call with `&&` (e.g. `cd dir && cmake -B build && cmake --build build && npm test`). NEVER use run_command for cat/head/tail/ls/find/grep/rg — batch read_file, list_files, search_files, and find_files together in one round. ZERO HALLUCINATION: verify exact file paths and exported symbol names with search_files/read_file before calling or editing them; never invent paths, flags, or APIs. Finish edits, run ONE combined `&&` verification command, and report exact observed output.',
             // System prompt: verify-after-edit rules + evidence gate.
@@ -234,7 +260,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
             // System prompt: communication.
             'Communication: be short and concise. Post a concise progress note between tool batches — the current action and nothing more. End substantive work with a final summary of at most 8 lines covering what changed, how you verified it (command and result), and any limitation that matters, checked against every part of the user request. Answer code-first: diff, command, or code block first, brief explanation after. Never restate the question and never open with filler such as "certainly!", "great question!", or "of course!". File changes and shell commands follow the selected approval mode.',
             // System prompt: failure protocol.
-            'Failure protocol: when a tool call fails, read the error and change the approach — different arguments, a different tool, or a different target path — never the identical call again. After two different approaches fail on the same problem, stop and report blocked honestly: list what you tried, the exact errors, and what you need to proceed. A user-denied action stays denied; do not retry it — explain or pick another path. Carry forward what earlier tool results taught you about this project (file layout, working commands, gotchas) into every later step.',
+            'Failure protocol: when a tool call fails, read the error and change the approach — different arguments, a different tool, or a different target path — never the identical call again. When checking an uncertain path or recovering from ENOENT/Permission denied, run ONE combined probe (`ls -ld "<target>" 2>/dev/null || find /home /Users -maxdepth 2 -iname "<basename>" -type d 2>/dev/null || ls -la ~`) to spot typos and locate the real user directory instead of blindly running mkdir -p. After two different approaches fail on the same problem, stop and report blocked honestly: list what you tried, the exact errors, and what you need to proceed. A user-denied action stays denied; do not retry it — explain or pick another path. Carry forward what earlier tool results taught you about this project (file layout, working commands, gotchas) into every later step.',
             // System prompt: repo instructions slot — memory.js injects AGENTS.md/CLAUDE.md/.hhr/rules.md via systemExtra below.
             'Project instructions: the harness injects AGENTS.md, CLAUDE.md, or .hhr/rules.md content below when present — follow it exactly for style, commands, and scope. When none was injected, read whichever exists (AGENTS.md, CLAUDE.md, README.md, or docs/ conventions) with read_file before making your first project change.',
             // Repo-instructions injection slot: systemExtra arrives as system
@@ -456,6 +482,9 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         }
         const remaining = maxToolCalls - toolCallsUsed;
         const tools = remaining > 0 && !forceFinalTextReply ? toolDefinitions : [];
+        // guarantee valid assistant.tool_calls -> tool_result pairing before every API call
+        workflowGuard.sanitizeToolCallPairs(messages);
+        const streamedWriteMeta = new Map();
         const res = await gateway.askWithTools({ messages, tools, model, provider,
           thinkingLevel: effectiveThinkingLevel,
           toolChoice: forceFinalTextReply
@@ -463,6 +492,20 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
             : (readOnlyMode && !planInvestigationPerformed || needsLocalAction && !(mutationPerformed && verificationPerformed) ? 'required' : 'auto'),
           onChunk: forceFinalTextReply || !(needsLocalAction && !(mutationPerformed && verificationPerformed)) ? chunk : () => {},
           onThinking,
+          onToolDelta: (info) => {
+            if (!info) return;
+            streamedWriteMeta.set(info.toolCallId, info);
+            step({
+              phase: 'tool-stream',
+              toolCallId: info.toolCallId,
+              toolName: info.toolName,
+              path: info.path || '',
+              text: info.text || '',
+              delta: info.delta || '',
+              totalLines: info.totalLines || 0,
+              done: false,
+            });
+          },
           signal });
         if (res && typeof res.thinking === 'string' && res.thinking && roundThinking.length === 0) {
           totalThinkingChars += res.thinking.length;
@@ -490,6 +533,17 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
 
         const calls = Array.isArray(res && res.toolCalls) ? res.toolCalls : [];
         if (!calls.length) {
+          if (mutationPerformed && !diffSanityChecked && !readOnlyMode && !subagentMode) {
+            diffSanityChecked = true;
+            const sanity = workflowGuard.runDiffSanityCheck(process.cwd());
+            if (sanity && !sanity.ok && sanity.issues.length) {
+              workflowGuard.upsertGuardNoteInMessages(
+                messages,
+                `Self-review diff check caught issue(s):\n- ${sanity.issues.join('\n- ')}\nFix these before finishing.`,
+              );
+              continue;
+            }
+          }
           const answer = (res && res.text) || '';
           if (needsLocalAction && !mutationPerformed && !forceFinalTextReply && toolCallsUsed === 0) {
             step({ phase: 'error', text: 'This model returned an answer without using a local file or command tool, so no project change was made. Choose a tool-calling model and retry.' });
@@ -588,6 +642,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
             },
           },
         );
+        const postRoundMessages = [];
         // pre-populate preparedReadResults from read cache or catch hallucinated paths before execution
         for (let ci = 0; ci < normalizedCalls.length; ci += 1) {
           if (preparedReadResults.has(ci)) continue;
@@ -609,6 +664,13 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               content: grounded.reason,
               args: parsedArgs,
             });
+          } else if (item.parts.name === 'edit_file') {
+            const tPath = workflowGuard.extractTargetFilePath(parsedArgs, sessionGuard.cwd);
+            if (tPath && !preGroundedPaths.has(tPath)) {
+              preGroundedPaths.add(tPath);
+              const hdr = workflowGuard.buildPreEditGroundingHeader(sessionGuard, tPath);
+              if (hdr) postRoundMessages.push({ role: 'system', content: hdr, _hhrGuardNote: true });
+            }
           }
         }
         for (let index = 0; index < normalizedCalls.length; index += 1) {
@@ -672,6 +734,9 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               toolCallsUsed += 1;
             }
             if (result.skillEvent && result.skillEvent.ok) {
+              if (result.skillEvent.action === 'unload') {
+                workflowGuard.evictStaleSkillBlocksInMessages(messages, [result.skillEvent.name]);
+              }
               syncActiveSkillsSlot(messages);
               step({
                 phase: 'skill',
@@ -693,6 +758,22 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
             if (result.ok && ['write_file', 'edit_file', 'apply_patch', 'apply_multi'].includes(result.name)) {
               if (!mutationPerformed) step({ phase: 'workflow', stage: 'mutate' });
               mutationPerformed = true;
+              if (result.name === 'write_file' || result.name === 'edit_file') {
+                const donePath = String((result.args && (result.args.path || result.args.Path || result.args.file)) || result.target || '');
+                const doneText = result.name === 'write_file'
+                  ? String((result.args && (result.args.content || result.args.Content)) || '')
+                  : String((result.args && (result.args.new_text || result.args.new_string || result.args.replacement)) || '');
+                step({
+                  phase: 'tool-stream',
+                  toolCallId: result.id,
+                  toolName: result.name,
+                  path: donePath,
+                  text: doneText,
+                  delta: '',
+                  totalLines: doneText ? doneText.split('\n').length : 0,
+                  done: true,
+                });
+              }
               verificationPerformed = false;
               verificationAttempted = false;
               const changedPath = result.args && (result.args.path || result.args.file);
@@ -717,11 +798,20 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
                 step({ phase: 'workflow', stage: 'verify' });
               }
             }
+            const compactedRaw = workflowGuard.compactToolResultForHistory(
+              result.name,
+              result.args,
+              result.result,
+              Math.min(MAX_TOOL_RESULT_CHARS, 16000),
+              sessionGuard,
+            );
             const budget = Math.max(0, MAX_TOOL_HISTORY_CHARS - toolHistoryChars);
             content = budget > 0
-              ? result.result.slice(0, Math.min(MAX_TOOL_RESULT_CHARS, budget))
+              ? compactedRaw.slice(0, Math.min(MAX_TOOL_RESULT_CHARS, budget))
               : 'Tool result omitted because this turn reached its result context limit.';
-            if (content.length < result.result.length && budget > 0) content += '\n… tool result truncated for context limits.';
+            if (content.length < compactedRaw.length && budget > 0) content += '\n… tool result truncated for context limits.';
+            workflowGuard.dedupeStaleReadsInMessages(messages, sessionGuard, result.name, result.args);
+            workflowGuard.pruneOldToolOutputsInPlace(messages, sessionGuard, 8);
             if (result.name === 'run_command' && mutationPerformed && !checkKind) {
               content += '\nThis command was not counted as verification. Run a relevant test, lint, typecheck, build, compile, validate, or diff check if the project provides one; otherwise report the change as unverified.';
             } else if (checkKind && !result.ok) {
@@ -779,7 +869,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               step({ phase: 'plan', text: revised.summary || `Revised plan: ${revised.steps.length} step(s)`, steps: revised.steps, summary: revised.summary, replan: true, failedTool: result.name });
               if (workflowRun) restartWorkflowForReplan(workflowRun, revised, question, replansUsed, step);
               else workflowRun = beginAgentWorkflow(revised, question, step) || workflowRun;
-              messages.push({
+              postRoundMessages.push({
                 role: 'user',
                 content: [
                   `Automatic replan: the ${result.name} tool call failed (${previewOfText(result.result, 200)}).`,
@@ -796,12 +886,18 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
           // The trailing system note is pushed AFTER any replan message so it
           // is the freshest instruction the model reasons from next round.
           // Purely additive; bounded to the last 8 lessons.
+          const enoentHint = result && !result.ok
+            ? workflowGuard.detectEnoentOrPermissionRecovery(result.name, result.args, result.result)
+            : null;
+          if (enoentHint) {
+            postRoundMessages.push({ role: 'system', content: enoentHint, _hhrGuardNote: true });
+          }
           const lesson = lessonFromToolResult(result);
           if (lesson) {
             lessons.push(lesson);
             if (lessons.length > 8) lessons.splice(0, lessons.length - 8);
             step({ phase: 'lesson', text: previewOfText(lesson, 160) });
-            messages.push({
+            postRoundMessages.push({
               role: 'system',
               content: [
                 'Lessons learned this turn — apply these to your next reasoning and tool calls; never repeat a failed call unchanged:',
@@ -823,29 +919,47 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               consecutiveIdenticalCalls = 1;
             }
             if (result.redirectHint) {
-              messages.push({ role: 'system', content: result.redirectHint });
+              postRoundMessages.push({ role: 'system', content: result.redirectHint });
             }
             if (result.stopTurn || consecutiveIdenticalCalls >= 2) {
               forceFinalTextReply = true;
-              messages.push({
+              postRoundMessages.push({
                 role: 'system',
                 content: 'STOP calling tools immediately. A repeated or no-op tool loop was detected. Output your final text answer to the user now.',
               });
+              // emit skipped tool results for any remaining calls in this round so tool_call_id pairing stays valid
+              for (let rem = index + 1; rem < normalizedCalls.length; rem += 1) {
+                const remParts = normalizedCalls[rem] && normalizedCalls[rem].parts;
+                if (remParts && remParts.id) {
+                  messages.push({ role: 'tool', tool_call_id: remParts.id, content: 'Skipped (loop guard halted round).' });
+                }
+              }
               break;
             }
             const verdict = stallGuard.observe(result);
             if (verdict && verdict.action === 'nudge') {
               step({ phase: 'stall-nudge', kind: verdict.kind, text: previewOfText(verdict.text, 200) });
-              messages.push({
+              postRoundMessages.push({
                 role: 'system',
                 content: `${verdict.text} Repeated-call signature: ${verdict.sig}`.slice(0, 600),
               });
             } else if (verdict && verdict.action === 'stop') {
               stallStop = { reason: verdict.reason, detail: verdict.detail };
               step({ phase: 'stall', reason: verdict.reason, text: `Stall guard: ${verdict.detail}.` });
+              for (let rem = index + 1; rem < normalizedCalls.length; rem += 1) {
+                const remParts = normalizedCalls[rem] && normalizedCalls[rem].parts;
+                if (remParts && remParts.id) {
+                  messages.push({ role: 'tool', tool_call_id: remParts.id, content: 'Skipped (stall guard halted round).' });
+                }
+              }
               break;
             }
           }
+        }
+        // flush deferred replan/lesson/guard notes ONLY after all role:'tool' messages are emitted
+        for (const pm of postRoundMessages) {
+          if (pm && pm._hhrGuardNote) workflowGuard.upsertGuardNoteInMessages(messages, pm.content);
+          else messages.push(pm);
         }
 
         // 1.6.0 R6: advisory soft-budget telemetry at the 50%/80% crossings.
@@ -861,18 +975,12 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         const roundShellCount = normalizedCalls.filter((c) => c && c.parts && c.parts.name === 'run_command').length;
         const roundFileEdit = normalizedCalls.some((c) => c && c.parts && ['write_file', 'edit_file', 'apply_patch', 'apply_multi'].includes(c.parts.name));
         if (roundShellCount > 1) {
-          messages.push({
-            role: 'system',
-            content: 'Workflow guard: you issued multiple run_command calls in one round. Combine related shell steps into a single run_command using &&.',
-          });
+          workflowGuard.upsertGuardNoteInMessages(messages, 'Workflow guard: you issued multiple run_command calls in one round. Combine related shell steps into a single run_command using &&.');
         }
         if (roundShellCount > 0 && !roundFileEdit) {
           consecutiveShellRounds += 1;
           if (consecutiveShellRounds >= 2) {
-            messages.push({
-              role: 'system',
-              content: 'Workflow guard: avoid consecutive run_command rounds without edits. Chain shell checks with && and use read_file / search_files / find_files to inspect files.',
-            });
+            workflowGuard.upsertGuardNoteInMessages(messages, 'Workflow guard: avoid consecutive run_command rounds without edits. Chain shell checks with && and use read_file / search_files / find_files to inspect files.');
           }
         } else if (roundFileEdit || roundShellCount === 0) {
           consecutiveShellRounds = 0;
@@ -894,9 +1002,13 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         } else if (roundFileEdit) {
           sessionGuard.consecutiveExploreRounds = 0;
         }
+        const evictedSkills = workflowGuard.trackSkillUsageRound(skillRuntime, messages, sessionGuard, normalizedCalls);
+        if (evictedSkills.length) {
+          syncActiveSkillsSlot(messages);
+        }
         const effNudge = workflowGuard.buildEfficiencyNudge(sessionGuard, round);
         if (effNudge) {
-          messages.push({ role: 'system', content: effNudge });
+          workflowGuard.upsertGuardNoteInMessages(messages, effNudge);
         }
 
         if (stallStop) break;

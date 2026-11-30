@@ -635,7 +635,7 @@ const { executeTool } = require('../src/tools');
   const wfSidebar = renderUiSidebar(30, {
     height: 36,
     workflow: sampleWf,
-    hhrVersion: '3.5.1',
+    hhrVersion: '4.0.0',
   });
   const wfSidebarPlain = wfSidebar.map((l) => stripAnsi(l)).join('\n');
   assert.ok(wfSidebarPlain.includes('2/4 (50%)'), 'sidebar workflow should show live count & pct');
@@ -732,6 +732,8 @@ const { executeTool } = require('../src/tools');
   await runWebsearchUnitTests();
   const { runCliAndDevtoolsTests } = require('./unit/cli-and-devtools.test');
   await runCliAndDevtoolsTests();
+  const { runSetupShellUnitTests } = require('./unit/setup-shell.test');
+  await runSetupShellUnitTests();
 
   // package.json exports validity check
   const pkgData = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));

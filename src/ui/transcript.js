@@ -320,8 +320,8 @@ function selectBalancedPreview(source, ascii) {
   return { rows: seq, remaining: Math.max(0, source.length - (startIdx + seq.length)) };
 }
 
-// frameless full-width tinted diff renderer: balanced 5-line inline preview or scrollable hunks
-function renderDiffCard({ title = 'Diff', diffLines = [], width = 76, collapsed = false, scrollOffset = 0, maxVisibleRows = 12 } = {}) {
+// frameless full-width tinted diff renderer: balanced 5-line inline preview (or 5-line tail) or scrollable hunks
+function renderDiffCard({ title = 'Diff', diffLines = [], width = 76, collapsed = false, scrollOffset = 0, maxVisibleRows = 12, tailPreview = false, streamingWrite = false } = {}) {
   const outer = Math.max(20, Math.floor(Number(width) || 76));
   const lines = Array.isArray(diffLines) ? diffLines : String(diffLines || '').split('\n');
   const lang = langFromTitle(title);
@@ -333,6 +333,16 @@ function renderDiffCard({ title = 'Diff', diffLines = [], width = 76, collapsed 
   const maxRows = Math.max(3, Math.floor(Number(maxVisibleRows) || 12));
 
   if (collapsed) {
+    if (tailPreview && source.length > 5) {
+      const earlier = source.length - 5;
+      const tailRows = source.slice(-5);
+      const hintText = `${ascii ? '...' : '…'} +${earlier} earlier line${earlier === 1 ? '' : 's'} (click to expand & scroll)`;
+      const out = [
+        paintCode('\x1b[2;38;5;245m', '\x1b[22;39m', clip(hintText, outer)),
+        ...tailRows.map((row) => formatDiffRow(row, outer, lang)),
+      ];
+      return { lines: out, maxScroll: Math.max(0, source.length - maxRows), stats };
+    }
     const { rows: shown, remaining } = selectBalancedPreview(source, ascii);
     const out = shown.map((row) => formatDiffRow(row, outer, lang));
     if (remaining > 0) {
@@ -343,16 +353,18 @@ function renderDiffCard({ title = 'Diff', diffLines = [], width = 76, collapsed 
   }
 
   const maxScroll = Math.max(0, source.length - maxRows);
-  const offset = Math.max(0, Math.min(maxScroll, Math.floor(Number(scrollOffset) || 0)));
+  const offset = streamingWrite ? maxScroll : Math.max(0, Math.min(maxScroll, Math.floor(Number(scrollOffset) || 0)));
   const visibleCount = Math.min(maxRows, Math.max(1, source.length));
   const out = [];
   for (let i = 0; i < visibleCount; i++) {
     out.push(formatDiffRow(source[offset + i] || { raw: '', kind: 'ctx', lineNum: null }, outer, lang));
   }
-  const foot = maxScroll > 0
-    ? `${offset + 1}-${offset + visibleCount}/${source.length} · click to collapse · wheel to scroll`
-    : 'click to collapse';
-  out.push(paintCode('\x1b[2;38;5;245m', '\x1b[22;39m', clip(foot, outer)));
+  const foot = streamingWrite
+    ? `writing live… (${source.length} lines)`
+    : maxScroll > 0
+      ? `${offset + 1}-${offset + visibleCount}/${source.length} · click to collapse · wheel to scroll`
+      : 'click to collapse';
+  out.push(paintCode(streamingWrite ? '\x1b[38;5;114m' : '\x1b[2;38;5;245m', streamingWrite ? '\x1b[39m' : '\x1b[22;39m', clip(foot, outer)));
   return { lines: out, maxScroll, scrollOffset: offset, stats };
 }
 

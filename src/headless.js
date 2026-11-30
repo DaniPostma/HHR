@@ -80,11 +80,28 @@ function clipValue(value, maxChars, depth = 0) {
 //   none     deny everything that asks for approval
 // Read-only tools never reach tools.js authorize(), so the allow-list here is
 // defensive; the policy really decides writes and run_command.
-function makeApproval(policy) {
+function makeApproval(policy, allowedPaths = null) {
+  const allowSet = Array.isArray(allowedPaths) && allowedPaths.length
+    ? new Set(allowedPaths.map((p) => path.resolve(String(p))))
+    : null;
   return async (action) => {
     const name = String((action && action.name) || '');
-    if (READ_ONLY_TOOL_NAMES.has(name)) return true;
-    return policy === 'auto';
+    if (READ_ONLY_TOOL_NAMES.has(name)) {
+      if (!allowSet) return true;
+      const target = action && action.args && (action.args.path || action.args.Path || action.args.file);
+      return !target || allowSet.has(path.resolve(String(target)));
+    }
+    if (policy !== 'auto') return false;
+    if (allowSet) {
+      if (name === 'run_command') {
+        const cmd = String((action && action.args && (action.args.command || action.args.CommandLine)) || '').trim();
+        return /^(?:zsh|bash|fish)\s+-n\s+/.test(cmd);
+      }
+      const rawTarget = (action && (action.target || (action.args && (action.args.path || action.args.Path || action.args.file)))) || '';
+      if (!rawTarget) return false;
+      return allowSet.has(path.resolve(String(rawTarget)));
+    }
+    return true;
   };
 }
 
@@ -121,6 +138,7 @@ async function runHeadless(options = {}) {
   const {
     task, cwd, model, provider, onEvent, approval, history,
     timeoutMs, maxToolRounds, maxToolCalls, signal,
+    systemPromptOverride, allowSubagents, allowedPaths,
   } = options;
   const startedAt = now();
   const emit = (event) => {
@@ -283,8 +301,10 @@ async function runHeadless(options = {}) {
       provider,
       signal: controller.signal,
       onChunk: () => {},
-      onToolCall: makeApproval(policy),
+      onToolCall: makeApproval(policy, allowedPaths),
       onStep,
+      ...(typeof systemPromptOverride === 'string' && systemPromptOverride.trim() ? { systemPromptOverride } : {}),
+      ...(typeof allowSubagents === 'boolean' ? { allowSubagents } : {}),
       ...(Number.isFinite(maxToolRounds) && maxToolRounds > 0 ? { maxToolRounds } : {}),
       ...(Number.isFinite(maxToolCalls) && maxToolCalls > 0 ? { maxToolCalls } : {}),
     });

@@ -419,16 +419,28 @@ function sidebarSessionUsage(sessionId) {
   };
 }
 
+let exitHookRegistered = false;
 function enterTerminalMode() {
   if (terminalModeActive || !process.stdout.isTTY || !process.stdin.isTTY) return;
-  process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?2004h');
+  const moveMode = process.env.HHR_MOUSE_MOVE === '1' ? '\x1b[?1003h' : '\x1b[?1002h';
+  process.stdout.write(`\x1b[?1049h\x1b[?25l\x1b[?1000h${moveMode}\x1b[?1006h\x1b[?2004h`);
   terminalModeActive = true;
   previousFrame = null;
+  if (!exitHookRegistered) {
+    exitHookRegistered = true;
+    process.on('exit', () => { try { restoreTerminal(); } catch (_) {} });
+  }
 }
 
 function restoreTerminal() {
   if (!terminalModeActive) return;
-  process.stdout.write('\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l');
+  const seq = '\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l';
+  try {
+    if (process.stdout && typeof process.stdout.fd === 'number') fs.writeSync(process.stdout.fd, seq);
+    else process.stdout.write(seq);
+  } catch (_) {
+    try { process.stdout.write(seq); } catch (_) {}
+  }
   terminalModeActive = false;
   previousFrame = null;
 }
@@ -2431,8 +2443,15 @@ function lastAssistantWithThinking() {
 }
 
 function toggleThinkingDisplay() {
+  if (!chat) return;
+  if (typeof chat.toggleAllThinking === 'function') {
+    const expanded = chat.toggleAllThinking();
+    showToast(expanded ? 'Thinking blocks expanded (sticky)' : 'Thinking blocks collapsed (sticky)');
+    render();
+    return;
+  }
   const message = lastAssistantWithThinking();
-  if (!message || !chat || typeof chat.toggleThinking !== 'function') return;
+  if (!message || typeof chat.toggleThinking !== 'function') return;
   chat.toggleThinking(message);
   render();
 }
@@ -2552,6 +2571,8 @@ async function runPrompt(displayText, prompt = displayText, options = {}) {
       },
       signal: activeAbort.signal,
       onStep: (step) => {
+        try {
+        if (!step || typeof step !== 'object') return;
         if (step && step.phase) {
           cockpitEventLog.push({ ts: Date.now(), phase: step.phase, label: step.label || step.text || step.phase, status: step.status || 'info' });
           if (cockpitEventLog.length > COCKPIT_LOG_MAX) cockpitEventLog.shift();
@@ -2579,6 +2600,46 @@ async function runPrompt(displayText, prompt = displayText, options = {}) {
           chat.add({ role: 'tool', label: 'stopped', text: step.text || 'Stopped by user.', status: 'stopped' });
           chat.clearActivity();
           finalizeSessionWorkflow(promptSessionId, 'paused');
+        } else if (step.phase === 'tool-stream') {
+          markFirstToken();
+          const toolId = String(step.toolCallId || '');
+          const toolName = String(step.toolName || 'write_file');
+          const shortPath = step.path ? String(step.path) : '';
+          const label = toolCallTitle({ name: toolName, args: shortPath ? { path: shortPath } : {} });
+          let card = toolId && [...chat.messages].reverse().find((m) => m.role === 'tool' && m.toolId === toolId);
+          if (!card && toolId) {
+            chat.add({
+              role: 'tool',
+              label,
+              toolName,
+              text: shortPath || label,
+              toolId,
+              status: 'running',
+              startedAt: Date.now(),
+              collapsed: false,
+            });
+            card = chat.messages[chat.messages.length - 1];
+          }
+          if (card) {
+            const codeLines = String(step.text || '').split('\n');
+            card.label = label;
+            card.toolName = toolName;
+            if (shortPath) card.text = shortPath;
+            card.tailPreview = true;
+            if (step.done) {
+              card.streamingWrite = false;
+              card.collapsed = !showToolDetails;
+            } else {
+              card.streamingWrite = true;
+              card.collapsed = false;
+              card.diffLines = codeLines.map((ln) => `+${ln}`);
+            }
+          }
+          if (!step.done) {
+            chat.setActivity(`Writing ${shortPath || toolName} (${step.totalLines || 0} lines)…`, { label: toolCallTitle(toolName), state: 'streaming' });
+            scheduleStreamRender();
+          }
+          return;
         } else if (step.phase === 'tool-output') {
           const tool = step.tool || {};
           const runningCard = tool.id && [...chat.messages].reverse().find((message) =>
@@ -2724,6 +2785,8 @@ async function runPrompt(displayText, prompt = displayText, options = {}) {
               card.status = status;
               // keep structured diffLines for 5-line inline red/green preview
               if (Array.isArray(tool.diffLines) && tool.diffLines.length) card.diffLines = tool.diffLines.slice();
+              card.streamingWrite = false;
+              if (tool.name === 'write_file' || tool.name === 'edit_file') card.tailPreview = true;
               card.collapsed = status === 'success' && !showToolDetails;
               card.durationMs = Math.max(0, Date.now() - (Number(card.startedAt) || Date.now()));
             } else chat.add({ role: 'tool', label, toolName: tool.name, text: detail, output, diffLines: tool.diffLines, toolId: tool.id, status, summary: resultSummary, collapsed: status === 'success' && !showToolDetails });
@@ -2741,6 +2804,12 @@ async function runPrompt(displayText, prompt = displayText, options = {}) {
           chat.setActivity(step.text, { label: activityLabel });
         }
         render();
+        } catch (stepErr) {
+          try {
+            const logPath = path.join(os.homedir(), '.hhr', 'last-crash.log');
+            fs.appendFileSync(logPath, `[${new Date().toISOString()}] onStep error: ${stepErr && stepErr.stack ? stepErr.stack : stepErr}\n`);
+          } catch (_) {}
+        }
       },
       onChunk: (chunk) => {
         if (chunk) {
@@ -2767,12 +2836,22 @@ async function runPrompt(displayText, prompt = displayText, options = {}) {
     if (result && result.answer) await revealBufferedAnswer(result.answer);
     lastRoute = result && result.route;
     if (!result || !result.answer) removeEmptyAssistantTurn();
+  } catch (err) {
+    const errMsg = (err && err.message) ? err.message : String(err || 'Unknown turn error');
+    try {
+      const logPath = path.join(os.homedir(), '.hhr', 'last-crash.log');
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      fs.appendFileSync(logPath, `[${new Date().toISOString()}] runPrompt error: ${err && err.stack ? err.stack : err}\n`);
+    } catch (_) {}
+    chat.add({ role: 'tool', label: 'error', text: `Turn error: ${errMsg}`, status: 'failed' });
+    removeEmptyAssistantTurn();
+    finalizeSessionWorkflow(promptSessionId, 'failed');
   } finally {
     stopWorkingHeartbeat();
     activeAbort = null;
     isRunning = false;
     chat.clearActivity();
-    maybeAutoCompactSession(promptSessionId);
+    try { maybeAutoCompactSession(promptSessionId); } catch (_) {}
     render();
     processPendingInput();
   }
@@ -3379,6 +3458,10 @@ function buildApprovalOverlay(termW, termH, pending) {
     '2. Accept & full access for this conversation',
     '3. No — tell hhr to find a different way',
   ];
+  const padRight = (text, width) => {
+    const s = String(text == null ? '' : text);
+    return s + ' '.repeat(Math.max(0, width - terminalCellWidth(s)));
+  };
   const fill = (content) => {
     const line = `│ ${padRight(clipAnsiCells(content, inner), inner)} │`;
     return theme.colors.surface ? theme.colors.surface(line) : `\x1b[48;5;235m${line}\x1b[49m`;
@@ -5261,11 +5344,11 @@ async function main() {
       return;
     }
     if (((ctrl && !shift && key === 't') || sequence === '\x14') && view === 'home') {
-      if (!isRunning) createSession();
+      toggleThinkingDisplay();
       return;
     }
     if (ctrl && shift && key === 't' && view === 'home') {
-      toggleThinkingDisplay();
+      if (!isRunning) createSession();
       return;
     }
     if (view === 'home' && handleShortcutAction({ ctrl, shift, key, str })) {

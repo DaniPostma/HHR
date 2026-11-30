@@ -38,14 +38,14 @@ async function runMacrosAndReleaseTests() {
     assert.strictEqual(del.ok, true);
 
     // 2. Release Checklist
-    const relRep = rel.checkReleaseReadiness({ cwd: tuiRoot, targetVersion: '3.5.1' });
-    assert.strictEqual(relRep.version, '3.5.1');
+    const relRep = rel.checkReleaseReadiness({ cwd: tuiRoot, targetVersion: '4.0.0' });
+    assert.strictEqual(relRep.version, '4.0.0');
     assert.ok(relRep.checks.some((c) => c.id === 'package.json' && c.ok));
     assert.ok(relRep.checks.some((c) => c.id === 'manifest.json' && c.ok));
-    assert.ok(relRep.changelogMarkdown.includes('## Release v3.5.1'));
+    assert.ok(relRep.changelogMarkdown.includes('## Release v4.0.0'));
 
-    const relCmd = await extra.runExtraCommandAction('/release', '3.5.1', { cwd: tuiRoot });
-    assert.ok(relCmd.handled && relCmd.output.includes('Release Readiness v3.5.1'));
+    const relCmd = await extra.runExtraCommandAction('/release', '4.0.0', { cwd: tuiRoot });
+    assert.ok(relCmd.handled && relCmd.output.includes('Release Readiness v4.0.0'));
 
     // 3. Palette checks
     const pSet = new Set(palette.COMMANDS.map(([c]) => c));

@@ -194,6 +194,7 @@ class Input {
     // app enables terminal mouse tracking. Keep a short suffix so sequences
     // split across stdin chunks are still recognized.
     this._mousePending = '';
+    this._recentMouseBodies = [];
     this._stdinMouseData = (chunk) => {
       // X10 mouse coordinates are raw single-byte values. Keep them intact
       // instead of letting UTF-8 replace wide-terminal coordinates > 0x7f.
@@ -204,6 +205,9 @@ class Input {
       let end = 0;
       while ((match = mouse.exec(data)) !== null) {
         end = mouse.lastIndex;
+        const nowMouse = Date.now();
+        this._recentMouseBodies.push({ full: match[0].slice(2), digits: match[0].slice(3), ts: nowMouse });
+        if (this._recentMouseBodies.length > 24) this._recentMouseBodies.shift();
         const button = Number(match[1]);
         const x = Number(match[2]);
         const y = Number(match[3]);
@@ -349,8 +353,26 @@ class Input {
       // otherwise turns the report into visible characters ("64;...M").
       // The raw data listener above handles the actual wheel action; discard
       // its corresponding keypress fragments here so they never enter prompt.
-      const startsMouseSequence = typeof sequence === 'string'
-        && (sequence.startsWith('\x1b[<') || sequence.startsWith('\x1b[M'));
+      const startsMouseSequence = (typeof sequence === 'string'
+        && (sequence.startsWith('\x1b[<') || sequence.startsWith('\x1b[M') || sequence.startsWith('[<')))
+        || Boolean(key && (key.code === '[<' || key.code === '[M'));
+      // if readline dropped the ESC[ prefix and leaked "<35;4;7M" or "35;4;7M" into rl.line, scrub it immediately
+      if (this.rl && this._recentMouseBodies && this._recentMouseBodies.length) {
+        const nowTs = Date.now();
+        const lineStr = String(this.rl.line || '');
+        const leakMatch = lineStr.match(/(<?\d{1,3};\d{1,5};\d{1,5}[Mm])$/);
+        if (leakMatch) {
+          const leaked = leakMatch[1];
+          const matchedRecent = this._recentMouseBodies.some((r) => nowTs - r.ts < 300 && (r.full === leaked || r.digits === leaked));
+          if (matchedRecent) {
+            const cleaned = lineStr.slice(0, lineStr.length - leaked.length);
+            this.rl.line = cleaned;
+            this.rl.cursor = Math.min(this.rl.cursor || 0, cleaned.length);
+            this._charBatch.length = 0;
+            return;
+          }
+        }
+      }
       if (this._mouseKeypressBuffer != null || startsMouseSequence) {
         if (this._mouseKeypressBuffer == null) {
           this._mouseLineBefore = this.rl ? String(this.rl.line || '') : this._value;

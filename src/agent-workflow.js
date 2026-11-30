@@ -368,6 +368,7 @@ function createOrchestratedTurnRunner(runTurnCoreFn) {
 }
 
 module.exports = {
+  plannerFactory,
   workflowStoreAdapter,
   normalizePlan,
   planSupportsGraph,

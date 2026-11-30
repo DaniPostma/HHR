@@ -388,9 +388,36 @@ async function writeFile(args, options, base) {
   if (groundingModule && groundingModule.sharedReadTracker) {
     try { groundingModule.sharedReadTracker.markCreated(target); } catch (_) {}
   }
-  const outcome = result(true, `✓ ${existing ? 'Updated' : 'Created'} ${target} (${Buffer.byteLength(content)} bytes).`);
+  const syntaxCheck = await runFastSyntaxCheckForFile(target);
+  const msg = syntaxCheck && !syntaxCheck.ok
+    ? `✓ ${existing ? 'Updated' : 'Created'} ${target} (${Buffer.byteLength(content)} bytes).\n⚠ Auto-syntax check FAILED:\n${syntaxCheck.error}`
+    : `✓ ${existing ? 'Updated' : 'Created'} ${target} (${Buffer.byteLength(content)} bytes).${syntaxCheck && syntaxCheck.label ? ` [${syntaxCheck.label}]` : ''}`;
+  const outcome = result(true, msg);
   attachDiffLines(outcome, existing ? buildUnifiedDiff(previousContent, content, target) : buildAddedFileDiff(content, target));
   return outcome;
+}
+
+// runs fast per-extension syntax validation inside the same mutation call so models never burn a round discovering syntax errors
+async function runFastSyntaxCheckForFile(targetPath) {
+  const ext = path.extname(String(targetPath || '')).toLowerCase();
+  try {
+    if (ext === '.js' || ext === '.cjs' || ext === '.mjs') {
+      await execFileAsync(process.execPath, ['--check', targetPath], { timeout: 4000 });
+      return { ok: true, label: 'node --check OK' };
+    }
+    if (ext === '.py') {
+      await execFileAsync('python3', ['-m', 'py_compile', targetPath], { timeout: 4000 });
+      return { ok: true, label: 'py_compile OK' };
+    }
+    if (ext === '.json') {
+      JSON.parse(fs.readFileSync(targetPath, 'utf8'));
+      return { ok: true, label: 'JSON valid' };
+    }
+    return null;
+  } catch (err) {
+    const out = String((err && (err.stderr || err.stdout || err.message)) || err).trim();
+    return { ok: false, error: out.slice(0, 1200) };
+  }
 }
 
 async function editFile(args, options, base) {
@@ -459,7 +486,12 @@ async function editFile(args, options, base) {
     try { fs.unlinkSync(temp); } catch (_) {}
     throw error;
   }
-  return attachDiffLines(result(true, `✓ Edited ${target}; replaced ${matches} match${matches === 1 ? '' : 'es'}.`), buildUnifiedDiff(original, updated, target));
+  const syntaxCheck = await runFastSyntaxCheckForFile(target);
+  const baseMsg = `✓ Edited ${target}; replaced ${matches} match${matches === 1 ? '' : 'es'}.`;
+  const msg = syntaxCheck && !syntaxCheck.ok
+    ? `${baseMsg}\n⚠ Auto-syntax check FAILED:\n${syntaxCheck.error}`
+    : `${baseMsg}${syntaxCheck && syntaxCheck.label ? ` [${syntaxCheck.label}]` : ''}`;
+  return attachDiffLines(result(true, msg), buildUnifiedDiff(original, updated, target));
 }
 
 async function applyPatch(args, options, base) {
@@ -627,6 +659,11 @@ function ignoreMatcherFor(root) {
 function listFiles(args, base) {
   const requested = argumentString(args, 'path', false) || '.';
   const target = resolvePath(requested, base);
+  if (!fs.existsSync(target)) {
+    let hint = '';
+    try { hint = require('./workflow-guard').probeMissingPathHint(target, base); } catch (_) {}
+    throw new Error(`Directory not found: ${target}.${hint ? ` ${hint}` : ''}`);
+  }
   const matcher = ignoreMatcherFor(target);
   const visible = [];
   let hidden = 0;
@@ -686,6 +723,11 @@ async function searchFiles(args, base) {
   const maxResults = Math.max(1, Math.min(200, Math.floor(Number(args.max_results) || 100)));
   const requested = argumentString(args, 'path', false) || '.';
   const root = resolvePath(requested, base);
+  if (!fs.existsSync(root)) {
+    let hint = '';
+    try { hint = require('./workflow-guard').probeMissingPathHint(root, base); } catch (_) {}
+    throw new Error(`Search path not found: ${root}.${hint ? ` ${hint}` : ''}`);
+  }
   const ignoreMatcher = ignoreMatcherFor(root);
   const stat = await fs.promises.stat(root);
   const matches = [];
@@ -783,6 +825,11 @@ function findFiles(args, base) {
   const matcher = globRegex(pattern);
   const requested = argumentString(args, 'path', false) || '.';
   const root = resolvePath(requested, base);
+  if (!fs.existsSync(root)) {
+    let hint = '';
+    try { hint = require('./workflow-guard').probeMissingPathHint(root, base); } catch (_) {}
+    throw new Error(`Search path not found: ${root}.${hint ? ` ${hint}` : ''}`);
+  }
   const ignoreMatcher = ignoreMatcherFor(root);
   const rootStat = fs.lstatSync(root);
   if (!rootStat.isDirectory()) throw new Error(`Search path is not a directory: ${root}`);

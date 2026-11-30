@@ -150,6 +150,113 @@ class CodeBlockCard(tk.Frame):
             pass
 
 
+class LiveWriteCard(tk.Frame):
+    """Green-accented live streaming write_file/edit_file card that auto-scrolls 12 lines and collapses to last 5 lines when done."""
+
+    def __init__(self, parent: tk.Misc, tool_name: str, file_path: str, fonts: dict[str, str], on_layout_change) -> None:
+        super().__init__(parent, bg="#0c1d17", highlightbackground="#10b981", highlightthickness=1)
+        self.fonts = fonts
+        self.on_layout_change = on_layout_change
+        self.tool_name = tool_name
+        self.file_path = file_path
+        self.full_text = ""
+        self.done = False
+        self.expanded = True
+
+        stripe = tk.Frame(self, bg="#10b981", width=3)
+        stripe.pack(side=tk.LEFT, fill=tk.Y)
+
+        inner = tk.Frame(self, bg="#0c1d17", padx=10, pady=6)
+        inner.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        hdr = tk.Frame(inner, bg="#0c1d17", cursor="hand2")
+        hdr.pack(fill=tk.X)
+        action = "Write" if tool_name == "write_file" else "Edit"
+        self.title_lbl = tk.Label(
+            hdr,
+            text=f"●  {action}({file_path or '…'}) · writing live…",
+            bg="#0c1d17",
+            fg="#34d399",
+            font=(fonts["mono"], 9, "bold"),
+            cursor="hand2",
+        )
+        self.title_lbl.pack(side=tk.LEFT)
+        self.hint_lbl = tk.Label(
+            hdr,
+            text="0 lines",
+            bg="#0c1d17",
+            fg="#6ee7b7",
+            font=(fonts["ui"], 8),
+            cursor="hand2",
+        )
+        self.hint_lbl.pack(side=tk.RIGHT)
+        for w in (hdr, self.title_lbl, self.hint_lbl):
+            w.bind("<Button-1>", lambda _e: self.toggle())
+
+        self.body = tk.Text(
+            inner,
+            wrap=tk.NONE,
+            bg="#081510",
+            fg="#a7f3d0",
+            font=(fonts["mono"], 9),
+            bd=0,
+            highlightthickness=0,
+            height=1,
+            padx=6,
+            pady=4,
+            state=tk.DISABLED,
+        )
+        self.body.pack(fill=tk.X, pady=(4, 0))
+
+    def update_stream(self, file_path: str, text: str, total_lines: int, done: bool) -> None:
+        if file_path:
+            self.file_path = file_path
+        self.full_text = text or ""
+        lines = self.full_text.splitlines()
+        nlines = max(total_lines, len(lines))
+        action = "Write" if self.tool_name == "write_file" else "Edit"
+        if not done:
+            self.done = False
+            self.expanded = True
+            self.title_lbl.configure(text=f"●  {action}({self.file_path or '…'}) · writing live…")
+            self.hint_lbl.configure(text=f"{nlines} lines")
+            self._render_body(lines, max_rows=12, scroll_end=True)
+        else:
+            self.done = True
+            self.expanded = False
+            self.title_lbl.configure(text=f"✓  {action}({self.file_path or '…'}) · {nlines} lines")
+            earlier = max(0, len(lines) - 5)
+            self.hint_lbl.configure(text=f"… +{earlier} earlier lines (click to expand)" if earlier > 0 else "click to collapse")
+            self._render_body(lines[-5:] if earlier > 0 else lines, max_rows=5, scroll_end=False)
+        if callable(self.on_layout_change):
+            self.on_layout_change()
+
+    def _render_body(self, lines: list[str], max_rows: int, scroll_end: bool) -> None:
+        self.body.configure(state=tk.NORMAL)
+        self.body.delete("1.0", tk.END)
+        if lines:
+            self.body.insert("1.0", "\n".join(lines))
+        self.body.configure(height=min(max_rows, max(1, len(lines))))
+        if scroll_end:
+            self.body.see(tk.END)
+        self.body.configure(state=tk.DISABLED)
+
+    def toggle(self) -> None:
+        if not self.done:
+            return
+        lines = self.full_text.splitlines()
+        self.expanded = not self.expanded
+        if self.expanded:
+            self.hint_lbl.configure(text=f"{len(lines)} lines (click to collapse)")
+            self._render_body(lines, max_rows=min(24, max(5, len(lines))), scroll_end=False)
+        else:
+            earlier = max(0, len(lines) - 5)
+            self.hint_lbl.configure(text=f"… +{earlier} earlier lines (click to expand)" if earlier > 0 else "click to expand")
+            self._render_body(lines[-5:] if earlier > 0 else lines, max_rows=5, scroll_end=False)
+        if callable(self.on_layout_change):
+            self.on_layout_change()
+
+
 class AssistantTurnCard(tk.Frame):
     """Assistant response card with streaming prose, Thinking accordion, tool chips, and code blocks."""
 
@@ -160,6 +267,7 @@ class AssistantTurnCard(tk.Frame):
         self.raw_text = ""
         self.think_card: ThinkingAccordion | None = None
         self.tools_row: tk.Frame | None = None
+        self.write_cards: dict[str, LiveWriteCard] = {}
 
         hdr = tk.Frame(self, bg=THEME["bg"])
         hdr.pack(fill=tk.X, pady=(0, 6))
@@ -223,6 +331,17 @@ class AssistantTurnCard(tk.Frame):
         chip.pack(side=tk.LEFT, padx=(0, 6), pady=2)
         if callable(self.on_layout_change):
             self.on_layout_change()
+
+    def update_write_stream(self, tool_id: str, tool_name: str, file_path: str, text: str, total_lines: int, done: bool) -> None:
+        if self.think_card and not self.think_card.finished:
+            self.think_card.mark_finished()
+        key = tool_id or f"{tool_name}:{file_path}"
+        wc = self.write_cards.get(key)
+        if wc is None:
+            wc = LiveWriteCard(self.content_holder, tool_name, file_path, self.fonts, self.on_layout_change)
+            wc.pack(fill=tk.X, pady=(0, 6), before=self.stream_text)
+            self.write_cards[key] = wc
+        wc.update_stream(file_path, text, total_lines, done)
 
     def append_chunk(self, delta: str) -> None:
         if not delta:
