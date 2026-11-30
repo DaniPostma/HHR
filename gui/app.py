@@ -42,7 +42,7 @@ class HhrDesktopApp:
         self.sidebar_open = not compact
         self.session_seq = 0
         self.state: dict = {
-            "version": "3.2.0",
+            "version": "3.5.1",
             "model": model or "kilo-auto/free",
             "mode": "build",
             "thinkingLevel": thinking or "hyper",
@@ -131,7 +131,7 @@ class HhrDesktopApp:
         tk.Frame(sb_foot, bg=THEME["border"], height=1).pack(fill=tk.X, pady=(0, 10))
         self.sb_meta_lbl = tk.Label(
             sb_foot,
-            text="v3.2.0 · Hyper-Horizon",
+            text="v3.5.1 · Hyper-Horizon",
             bg=THEME["sidebar"],
             fg=THEME["muted"],
             font=(self.fonts["ui"], 8),
@@ -685,7 +685,7 @@ class HhrDesktopApp:
         git_txt = f"{git.get('branch', '')}" if git.get("isRepo") else ""
         rss = state.get("memoryRssMb", 0)
         self.header_status.configure(text=f"{git_txt}  ·  {rss} MB" if git_txt else f"{rss} MB")
-        self.sb_meta_lbl.configure(text=f"v{state.get('version', '3.2.0')} · {state.get('thinkingLevel', 'hyper')} · {rss}MB RAM")
+        self.sb_meta_lbl.configure(text=f"v{state.get('version', '3.5.1')} · {state.get('thinkingLevel', 'hyper')} · {rss}MB RAM")
 
     def _on_close(self) -> None:
         self.bridge.stop()

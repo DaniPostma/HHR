@@ -8,6 +8,11 @@ const VERSION_URL = 'https://danipostma.nl/hhr-version.txt';
 const INSTALLER_URL = 'https://danipostma.nl/hhr-install.sh';
 const MIRROR_VERSION_URL = 'https://hhr-ai.vercel.app/version.txt';
 const MIRROR_INSTALLER_URL = 'https://hhr-ai.vercel.app/install.sh';
+const GITHUB_REPO = (process.env.HHR_GITHUB_REPO || 'DaniPostma/HHR').trim();
+const GITHUB_BRANCH = (process.env.HHR_GITHUB_BRANCH || 'main').trim();
+const GITHUB_RAW_BASE = `https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}`;
+const GITHUB_PKG_URL = `${GITHUB_RAW_BASE}/package.json`;
+const GITHUB_MANIFEST_URL = `${GITHUB_RAW_BASE}/manifest.json`;
 const INSTALL_TIMEOUT_MS = 120000;
 const VERSION_FETCH_TIMEOUT_MS = 2000;
 // Brief negative-result cache: a failed or "up to date" check is remembered for
@@ -53,15 +58,26 @@ async function fetchVersionFrom(url) {
   }
 }
 
-// Probe the primary and the mirror in parallel (worst case one timeout window,
-// not two), preferring the higher usable version (null = unusable content).
+async function fetchGithubVersion() {
+  const raw = await fetchVersionFrom(GITHUB_PKG_URL);
+  if (!raw) return null;
+  try {
+    const pkg = JSON.parse(raw);
+    return pkg && pkg.version ? String(pkg.version).trim() : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Probe primary, mirror, and GitHub package.json in parallel (worst case one timeout window).
 async function probeRemoteVersion(currentVersion) {
-  const [primary, mirror] = await Promise.all([
+  const [primary, mirror, githubVer] = await Promise.all([
     fetchVersionFrom(VERSION_URL),
     fetchVersionFrom(MIRROR_VERSION_URL),
+    fetchGithubVersion(),
   ]);
   let best = null;
-  for (const remote of [primary, mirror]) {
+  for (const remote of [primary, mirror, githubVer]) {
     if (!remote) continue;
     const comparison = compareVersions(remote, currentVersion);
     if (comparison == null) continue;
@@ -89,13 +105,18 @@ const MANIFEST_URL = 'https://danipostma.nl/tui/manifest.json';
 const FINGERPRINT_PATH = path.join(os.homedir(), '.hhr', 'install-fingerprint.txt');
 
 async function fetchManifestFingerprint() {
-  const res = await fetch(MANIFEST_URL, { signal: AbortSignal.timeout(5000) });
-  if (!res.ok) return null;
-  const manifest = await res.json();
-  const files = manifest && manifest.files;
-  if (!files || typeof files !== 'object') return null;
-  const lines = Object.keys(files).sort().map((name) => name + ':' + files[name]);
-  return crypto.createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 32);
+  for (const url of [MANIFEST_URL, GITHUB_MANIFEST_URL]) {
+    try {
+      const res = await fetch(`${url}?ts=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+      if (!res.ok) continue;
+      const manifest = await res.json();
+      const files = manifest && manifest.files;
+      if (!files || typeof files !== 'object') continue;
+      const lines = Object.keys(files).sort().map((name) => name + ':' + files[name]);
+      return crypto.createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 32);
+    } catch (_) {}
+  }
+  return null;
 }
 
 function readLocalFingerprint() {
@@ -201,6 +222,16 @@ async function doUpdate() {
   if (mirror.relaunch) {
     await recordInstalledFingerprint();
     return mirror;
+  }
+  try {
+    const cliUpd = require('./updater');
+    const ghRes = await cliUpd.runCliUpdate({ checkOnly: false, quiet: true });
+    if (ghRes && ghRes.ok) {
+      await recordInstalledFingerprint();
+      return { relaunch: true };
+    }
+  } catch (ghErr) {
+    return { relaunch: false, error: `${primary.error} Mirror failed: ${mirror.error} GitHub fallback failed: ${(ghErr && ghErr.message) || ghErr}` };
   }
   return { relaunch: false, error: `${primary.error} Mirror fallback also failed: ${mirror.error}` };
 }

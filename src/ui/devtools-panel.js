@@ -275,9 +275,23 @@ function renderOverviewTab(store, innerW, runtimeInfo = {}) {
   const frameStats = computeNumericStats(store.frameTimesMs);
   const mem = inspectProcessMemory();
   const estFps = frameStats.avg > 0 ? Math.min(240, Math.round(1000 / frameStats.avg)) : 60;
+  // pull live workflow-guard 200 req/h stats when available
+  const guard = global.__hhrSessionGuard || null;
+  let rateVal = '0/200 req/h';
+  let savedVal = '0 coalesced · 0 cached';
+  if (guard) {
+    try {
+      const wg = require('../workflow-guard');
+      const st = wg.getRateBudgetStatus(guard);
+      rateVal = `${st.used}/${st.cap} req/h (${st.burnPerMin}/m)`;
+      savedVal = `${st.coalescedSaved} chained · ${st.cacheHits} cached`;
+    } catch (_) {}
+  }
   const pairs = [
     { key: 'Renders', value: String(store.counters.renders), tone: 'ok' },
     { key: 'Frame p95', value: `${frameStats.p95.toFixed(1)}ms (~${estFps}fps)`, tone: frameStats.p95 > 32 ? 'warn' : 'ok' },
+    { key: 'Req Budget', value: rateVal, tone: 'accent' },
+    { key: 'Calls Saved', value: savedVal, tone: 'ok' },
     { key: 'Tool Calls', value: `${store.counters.toolCalls} (${store.counters.toolErrors} err)`, tone: store.counters.toolErrors > 0 ? 'err' : 'ok' },
     { key: 'Heap Used', value: `${mem.heapUsedMb} / ${mem.heapTotalMb}`, tone: mem.heapRatio > 0.85 ? 'warn' : 'ok' },
     { key: 'Model', value: String(runtimeInfo.model || 'default'), tone: 'accent' },

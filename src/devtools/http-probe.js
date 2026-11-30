@@ -116,7 +116,7 @@ function singleHop(urlObj, method, timeoutMs, maxBodyBytes) {
         method,
         timeout: timeoutMs,
         headers: {
-          'user-agent': 'hhr-ai-http-probe/3.2.0',
+          'user-agent': 'hhr-ai-http-probe/3.5.1',
           accept: 'application/json, text/html, text/plain, */*',
         },
       },

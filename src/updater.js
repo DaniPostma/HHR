@@ -13,6 +13,10 @@ const { promisify } = require('node:util');
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_BASE_URL = 'https://danipostma.nl/tui';
+const GITHUB_REPO = (process.env.HHR_GITHUB_REPO || 'DaniPostma/HHR').trim();
+const GITHUB_BRANCH = (process.env.HHR_GITHUB_BRANCH || 'main').trim();
+const GITHUB_RAW_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}`;
+const GITHUB_COMMIT_API = `https://api.github.com/repos/${GITHUB_REPO}/commits/${GITHUB_BRANCH}`;
 const MANAGED_PREFIXES = ['bin/', 'src/', 'gui/', 'hack/', 'package.json', 'package-lock.json', 'PATCHNOTES.md'];
 
 function normalizeBaseUrl(raw) {
@@ -220,7 +224,7 @@ function createProgressTracker({ quiet, onProgress }) {
 }
 
 // evaluate whether remote/upstream state actually differs meaningfully from local install
-function computeUpdateAvailability(localManifest, localPkg, nextManifest, delta) {
+function computeUpdateAvailability(localManifest, localPkg, nextManifest, delta, remoteAhead = 0) {
   const totalChanges = delta.added.length + delta.updated.length + delta.removed.length;
   const curVer = String((localPkg && localPkg.version) || (localManifest && localManifest.version) || '0.0.0').replace(/^v/i, '');
   const nxtVer = String((nextManifest && nextManifest.version) || curVer).replace(/^v/i, '');
@@ -229,9 +233,9 @@ function computeUpdateAvailability(localManifest, localPkg, nextManifest, delta)
   const localAt = localManifest && localManifest.generatedAt ? Date.parse(localManifest.generatedAt) : 0;
   const nextAt = nextManifest && nextManifest.generatedAt ? Date.parse(nextManifest.generatedAt) : 0;
   const newerTime = Number.isFinite(nextAt) && Number.isFinite(localAt) && nextAt > localAt;
-  // never pop false-positive updates when 0 files changed
-  const updateAvailable = totalChanges > 0 && (newerVer || (sameOrNewerVer && (newerTime || !localManifest)));
-  return { totalChanges, curVer, nxtVer, newerVer, newerTime, updateAvailable };
+  // trigger update when files changed + (newer semver, newer manifest timestamp, no local manifest, or git remote ahead)
+  const updateAvailable = remoteAhead > 0 || (totalChanges > 0 && (newerVer || (sameOrNewerVer && (newerTime || !localManifest))));
+  return { totalChanges, curVer, nxtVer, newerVer, newerTime, remoteAhead, updateAvailable };
 }
 
 // async updater entry for both `hhr --update` CLI and animated TUI modal
@@ -252,45 +256,76 @@ async function runCliUpdate(options = {}) {
 
   let nextManifest = null;
   let commitHash = '';
+  let downloadBaseUrl = source.baseUrl;
+  let remoteAhead = 0;
 
   if (source.mode === 'remote') {
     try {
       nextManifest = await fetchJsonRemote(`${source.baseUrl}/manifest.json`);
       commitHash = sha256Buffer(Buffer.from(JSON.stringify((nextManifest && nextManifest.files) || {}))).slice(0, 8);
-    } catch (remoteErr) {
-      // fallback to local checkout only if remote website is unreachable and repoDir fallback exists
-      const fallbackDir = path.resolve(__dirname, '..');
-      if (fs.existsSync(path.join(fallbackDir, '.git'))) {
-        source = { mode: 'git-local', dir: fallbackDir, baseUrl: source.baseUrl };
-      } else {
-        throw remoteErr;
+    } catch (_) {
+      // primary site unreachable or missing manifest -> try GitHub raw directly before local fallback
+      try {
+        nextManifest = await fetchJsonRemote(`${GITHUB_RAW_URL}/manifest.json`);
+        downloadBaseUrl = GITHUB_RAW_URL;
+        try {
+          const ghCommit = await fetchJsonRemote(GITHUB_COMMIT_API);
+          if (ghCommit && ghCommit.sha) commitHash = String(ghCommit.sha).slice(0, 8);
+        } catch (_) {}
+        if (!commitHash) commitHash = sha256Buffer(Buffer.from(JSON.stringify((nextManifest && nextManifest.files) || {}))).slice(0, 8);
+      } catch (ghErr) {
+        const fallbackDir = path.resolve(__dirname, '..');
+        if (fs.existsSync(path.join(fallbackDir, '.git'))) {
+          source = { mode: 'git-local', dir: fallbackDir, baseUrl: source.baseUrl };
+        } else {
+          throw ghErr;
+        }
       }
     }
   }
 
   if (source.mode === 'git-local') {
+    // fetch from GitHub origin even on checkOnly so we actually see remote commits
+    if (pull) {
+      try {
+        await execFileAsync('git', ['fetch', 'origin', GITHUB_BRANCH, '--quiet'], { cwd: source.dir, timeout: 6000 });
+        const aheadRaw = (await execFileAsync('git', ['rev-list', '--count', `HEAD..origin/${GITHUB_BRANCH}`], { cwd: source.dir, timeout: 3000 })).stdout.trim();
+        remoteAhead = Number.parseInt(aheadRaw, 10) || 0;
+      } catch (_) {}
+    }
     if (pull && !checkOnly) {
       try {
         const dirty = (await execFileAsync('git', ['status', '--porcelain'], { cwd: source.dir, timeout: 4000 })).stdout.trim();
-        if (!dirty) await execFileAsync('git', ['pull', '--ff-only'], { cwd: source.dir, timeout: 15000 });
+        if (!dirty) await execFileAsync('git', ['pull', '--ff-only', 'origin', GITHUB_BRANCH], { cwd: source.dir, timeout: 15000 });
       } catch (_) {}
     }
-    try {
-      commitHash = (await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: source.dir, timeout: 3000 })).stdout.trim();
-    } catch (_) {}
-    nextManifest = readJsonSafe(path.join(source.dir, 'manifest.json'));
-    if (!nextManifest || !nextManifest.files) {
-      const pkg = readJsonSafe(path.join(source.dir, 'package.json')) || {};
-      nextManifest = { version: pkg.version || '3.2.0', files: scanManagedHashes(source.dir) };
-    } else {
-      nextManifest = { ...nextManifest, files: { ...nextManifest.files, ...scanManagedHashes(source.dir) } };
+    if (checkOnly && remoteAhead > 0) {
+      try {
+        commitHash = (await execFileAsync('git', ['rev-parse', '--short', `origin/${GITHUB_BRANCH}`], { cwd: source.dir, timeout: 3000 })).stdout.trim();
+        const remoteManRaw = (await execFileAsync('git', ['show', `origin/${GITHUB_BRANCH}:manifest.json`], { cwd: source.dir, timeout: 3000 })).stdout;
+        nextManifest = JSON.parse(remoteManRaw);
+      } catch (_) {}
+    }
+    if (!commitHash) {
+      try {
+        commitHash = (await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: source.dir, timeout: 3000 })).stdout.trim();
+      } catch (_) {}
+    }
+    if (!nextManifest) {
+      nextManifest = readJsonSafe(path.join(source.dir, 'manifest.json'));
+      if (!nextManifest || !nextManifest.files) {
+        const pkg = readJsonSafe(path.join(source.dir, 'package.json')) || {};
+        nextManifest = { version: pkg.version || '3.5.1', files: scanManagedHashes(source.dir) };
+      } else {
+        nextManifest = { ...nextManifest, files: { ...nextManifest.files, ...scanManagedHashes(source.dir) } };
+      }
     }
   }
 
   const nextFiles = (nextManifest && nextManifest.files) || {};
   const managedKeys = Object.keys(nextFiles).filter(isManagedInstallPath).sort();
   const delta = diffManifest(localFiles, nextFiles);
-  const avail = computeUpdateAvailability(localManifest, localPkg, nextManifest, delta);
+  const avail = computeUpdateAvailability(localManifest, localPkg, nextManifest, delta, remoteAhead);
 
   if (checkOnly) {
     const status = avail.totalChanges === 0
@@ -332,7 +367,7 @@ async function runCliUpdate(options = {}) {
       } else if (source.mode === 'git-local') {
         await fsp.copyFile(path.join(source.dir, rel), dest);
       } else {
-        const buf = await fetchBufferRemote(`${source.baseUrl}/${rel}`);
+        const buf = await fetchBufferRemote(`${downloadBaseUrl}/${rel}`);
         if (nextFiles[rel] && sha256Buffer(buf) !== nextFiles[rel]) {
           throw new Error(`Checksum mismatch on downloaded ${rel}`);
         }
@@ -388,7 +423,7 @@ async function runCliUpdate(options = {}) {
   tracker.stepTo(100, 'Complete');
   tracker.finishLine();
 
-  const newVer = (readJsonSafe(path.join(installDir, 'package.json')) || {}).version || avail.nxtVer || '3.2.0';
+  const newVer = (readJsonSafe(path.join(installDir, 'package.json')) || {}).version || avail.nxtVer || '3.5.1';
   log(`✓ Updated hhr v${newVer} (${commitHash || 'remote'}): +${delta.added.length} added, ~${delta.updated.length} updated, -${delta.removed.length + pruned.length} removed.`);
   return { ok: true, version: newVer, commitHash, delta, prunedCount: pruned.length, fileCount: managedKeys.length };
 }

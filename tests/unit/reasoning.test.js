@@ -164,7 +164,7 @@ async function runReasoningUnitTests() {
   const statsRes = await extra.runExtraCommandAction('/stats', 'src/reasoning', { cwd: tuiRoot, thinkingLevel: 'hyper' });
   assert.ok(statsRes.output.includes('HHR Workspace Telemetry') && statsRes.output.includes('MB RSS'));
 
-  const sb = renderSidebar(40, { hhrVersion: '3.2.0', thinkingLevel: 'hyper', cwd: tuiRoot }).lines.map(stripAnsi).join('\n');
+  const sb = renderSidebar(40, { hhrVersion: '3.5.1', thinkingLevel: 'hyper', cwd: tuiRoot }).lines.map(stripAnsi).join('\n');
   assert.ok(sb.includes('Horizon') && sb.includes('hyper reasoning'));
   assert.ok(sb.includes('MB RSS') && sb.includes('heap'));
 

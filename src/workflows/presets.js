@@ -1,6 +1,6 @@
 'use strict';
 
-// 12 structured workflow presets + goal-to-preset matcher + prompt compiler for HHR v3.2.0
+// 12 structured workflow presets + goal-to-preset matcher + prompt compiler for HHR v3.5.1
 // keep step IDs short & stable so checkpoint recovery + VM bytecode stays deterministic
 const PRESETS = [
   {

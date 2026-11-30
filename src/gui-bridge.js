@@ -13,7 +13,7 @@ function safeRequire(id) {
   }
 }
 
-const pkg = safeRequire('../package.json') || { version: '3.2.0' };
+const pkg = safeRequire('../package.json') || { version: '3.5.1' };
 const settingsMod = safeRequire('./settings');
 const providersMod = safeRequire('./providers');
 const gatewayMod = safeRequire('./gateway');
@@ -129,7 +129,7 @@ function createBridgeSession(emit, options = {}) {
       : [];
 
     return {
-      version: pkg.version || '3.2.0',
+      version: pkg.version || '3.5.1',
       cwd: state.cwd,
       model: state.model,
       provider: state.provider,
