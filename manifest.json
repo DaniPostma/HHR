@@ -1,11 +1,11 @@
 {
   "version": "3.5.3",
-  "generatedAt": "2026-12-01T01:44:56.721Z",
+  "generatedAt": "2026-12-01T01:51:01.044Z",
   "files": {
     ".github/ISSUE_TEMPLATE/bug_report.md": "5c3d20656fa83b9c0ed3f98b419cbdbaf450518ee98fb0bf651a36d78583ea48",
     ".github/ISSUE_TEMPLATE/feature_request.md": "e71cc3c1c924b182acaa462d2ccbb1a85a29a7e4fe9a1375f39a76bb76b75396",
     ".github/PULL_REQUEST_TEMPLATE.md": "a33d58f6ae9ebce0f1f34f3b9ab94758d3fe7b98cceb4ab99ab4e3a66e9c3a60",
-    ".github/workflows/ci.yml": "c30fc3becbd86a2eed0068c931725aa06a6a8307c2cecdabde9f9459b0f034af",
+    ".github/workflows/ci.yml": "ecec109aa4f496cf50a31bfa4a35c3a4820b37dc46873a9bba77b770789a4d3e",
     ".gitignore": "b10f0111ef865a2a8b58267180aec0f2078dc2818026182e79e5c5af1781feb7",
     "CHANGELOG": "fa27fe253cc81672e8cf5fde27e2621d11439d421117ea892a9275fb868a6762",
     "CHANGES.md": "19601c118a6e3d96aade204b61e3cc9ad8bf183b9b6594eefd40f26cb4846ca3",
@@ -567,7 +567,7 @@
     "tests/studio/test_core_theme.cpp": "6cfb0e6eaa0f3933549f2610f1fa599312ca8e6d5b1ebb5fd84824ca9ffa24b8",
     "tests/studio/test_docking_onboarding.cpp": "35d0815196c5cb559c4abaf10ffe9ae50729a792dc4a0b0f442d24f618f3620c",
     "tests/studio/test_editor_lsp.cpp": "c5b2bfaaa0bbc26b0582bc920f011de8852589f9b384ca33c24bccb1f456f025",
-    "tests/studio/test_execution_vcs.cpp": "7df36f65fe718f4cf8e3660f8365ae0384582afb6fe606e0cc3aed82c78056db",
+    "tests/studio/test_execution_vcs.cpp": "e6d7a412d492ed1410bcc48b8e1bc5478d14ed706bfe8ffb41c4a4df84fe5e2c",
     "tests/studio/test_main.cpp": "55441a8d03b0eb0a9ca039d49e05a629b0f3e27c5e29fc509febf316feecd3df",
     "tests/studio/test_suites.hpp": "69bf84d9eb0e23a2398fe3b52955078788356a9ebd41ededea06560c6dae4985",
     "tests/unit/cli-and-devtools.test.js": "81032dfa02780c5ea2b9d5140b2be635e7057b45aaeaafd212c5db41148a1393",

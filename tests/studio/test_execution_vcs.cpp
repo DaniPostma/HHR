@@ -25,6 +25,26 @@
 
 namespace hhr::studio::tests {
 
+namespace {
+
+std::string find_git_repo_root() {
+  std::error_code ec;
+  auto cur = std::filesystem::current_path(ec);
+  while (!ec && !cur.empty()) {
+    if (std::filesystem::exists(cur / ".git", ec)) {
+      return cur.string();
+    }
+    const auto parent = cur.parent_path();
+    if (parent == cur) {
+      break;
+    }
+    cur = parent;
+  }
+  return std::filesystem::current_path(ec).string();
+}
+
+}  // namespace
+
 bool run_execution_vcs_suite() {
   // 1. CMakeParser & compiler diagnostic parsing
   const auto targets = execution::CMakeParser::parse_cmake_lists(
@@ -94,7 +114,7 @@ bool run_execution_vcs_suite() {
   bms.toggle_bookmark("main.cpp", 10, "entry");
   STUDIO_ASSERT(bms.entries().size() == 1, "Bookmarks toggle failed");
 
-  vcs::GitRepository git("/home/dxn1/mysite/tui");
+  vcs::GitRepository git(find_git_repo_root());
   STUDIO_ASSERT(git.is_git_repo(), "GitRepository repo detection failed");
   ui::panels::GitLogPanel git_log;
   git_log.refresh(git, 5);

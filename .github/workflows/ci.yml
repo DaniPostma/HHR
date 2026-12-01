@@ -37,6 +37,8 @@ jobs:
         run: npm run lint:all
 
       - name: Run tests
+        env:
+          COLORTERM: truecolor
         run: npm test
 
       - name: Run self-checks
