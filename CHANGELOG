@@ -1,3 +1,14 @@
+## [3.5.3] - 2026-12-01
+
+### Added
+
+- **GitHub Open-Source Release & Documentation**: Published under the MIT license with `docs/` guides (`architecture.md`, `cli-and-commands.md`, `providers-and-config.md`, `workflows-and-grounding.md`, `building-native.md`), `CONTRIBUTING.md`, and `.github/` issue templates.
+- **CI Workflows**: Added GitHub Actions CI (`.github/workflows/ci.yml`) covering Node.js (18, 20, 22) lint/tests/self-checks and C++20 `hhr-studio` CMake build and `ctest`.
+
+### Changed
+
+- **Release Polish & CLI**: Reworked `--crawl` and CLI output formatting (`src/cli/cmd-crawl.js`, `src/cli/cmd-run.js`, `src/cli/format-output.js`), updated GTK native chrome, and bumped package/manifest version to `3.5.3`.
+
 ##  [3.0.1] - 2026-11-23 - workflow 
 
 added code syntax highlighting - to code additions and code deletions 

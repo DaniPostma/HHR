@@ -4,7 +4,8 @@
 
 <br />
 
-![Version](https://img.shields.io/badge/v3.5.2-38bdf8?style=flat-square)
+![Version](https://img.shields.io/badge/v3.5.3-38bdf8?style=flat-square)
+[![CI](https://github.com/DaniPostma/HHR/actions/workflows/ci.yml/badge.svg)](https://github.com/DaniPostma/HHR/actions/workflows/ci.yml)
 ![Node](https://img.shields.io/badge/Node-%3E%3D18-339933?style=flat-square&logo=nodedotjs&logoColor=white)
 ![C++20](https://img.shields.io/badge/C%2B%2B20-hhr--studio-00599C?style=flat-square&logo=cplusplus&logoColor=white)
 ![OS](https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-111827?style=flat-square)
@@ -36,7 +37,25 @@ Core harness capabilities built into the default loop:
 
 ---
 
-## Demo — Built-in Crawler (`hhr --crawl --gui`)
+## Previews
+
+### 60fps TUI (`hhr`)
+
+Mode-colored composer, `@file` autocomplete, `/workflow` progress, word-level diffs, and atomic TX commits:
+
+<p align="center">
+  <img src="./assets/tui-demo.svg" alt="HHR 60fps TUI preview" width="100%" />
+</p>
+
+### Native GTK4 GUI (`hhr --gui`)
+
+Desktop agent workspace with quick-action chips and live session composer:
+
+<p align="center">
+  <img src="./assets/gui-preview.png" alt="HHR Native GTK4 GUI preview" width="100%" />
+</p>
+
+### Built-in Crawler (`hhr --crawl --gui`)
 
 Live multi-host web crawl, deduplication, and markdown report synthesis with follow-up Q&A (took ~5–10 minutes to build):
 
@@ -46,7 +65,7 @@ Live multi-host web crawl, deduplication, and markdown report synthesis with fol
 
 ---
 
-## Install
+## Quick Start
 
 Requires **Node.js >= 18** and **npm >= 9**.
 
@@ -55,13 +74,10 @@ git clone https://github.com/DaniPostma/HHR.git
 cd HHR
 npm install
 npm link
+hhr
 ```
 
-Run `hhr` from any project directory, or run directly without linking:
-
-```bash
-node bin/hhr.js
-```
+Or run directly without linking: `node bin/hhr.js`. Configure a provider inside the TUI with `/provider` (or run headless via `hhr run "fix failing tests"`).
 
 ### Build native C++20 `hhr-studio` (optional)
 
@@ -198,6 +214,8 @@ ctest --test-dir build --output-on-failure
 - [Providers & Configuration](./docs/providers-and-config.md) — `~/.hhr/config.json`, providers, failover, and env vars
 - [Workflows, Grounding & Safety](./docs/workflows-and-grounding.md) — grounding engine, atomic transactions, presets, and `/bugswatter`
 - [Building Native Components](./docs/building-native.md) — CMake `hhr-studio`, GTK4 GUI addon, and verification self-checks
+- [Patch Notes](./PATCHNOTES.md) — release history and v3.5.3 changes
+- [Contributing](./CONTRIBUTING.md) — dev setup, test checks, and PR guidelines
 
 ---
 

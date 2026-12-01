@@ -1,0 +1,95 @@
+<svg width="1000" height="520" viewBox="0 0 1000 520" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1000" y2="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b0f17"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97757"/>
+      <stop offset="100%" stop-color="#eb9f7f"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer window -->
+  <rect width="1000" height="520" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Titlebar -->
+  <path d="M 0 14 A 14 14 0 0 1 14 0 L 986 0 A 14 14 0 0 1 1000 14 L 1000 38 L 0 38 Z" fill="#161b22"/>
+  <line x1="0" y1="38" x2="1000" y2="38" stroke="#262c36" stroke-width="1"/>
+  <circle cx="22" cy="19" r="5.5" fill="#ff5f56"/>
+  <circle cx="40" cy="19" r="5.5" fill="#ffbd2e"/>
+  <circle cx="58" cy="19" r="5.5" fill="#27c93f"/>
+  <text x="500" y="23" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#8b949e">hhr — ~/projects/api  •  v3.5.3  •  anthropic:claude-sonnet-4</text>
+
+  <!-- Session Tab Bar -->
+  <rect x="0" y="38" width="1000" height="32" fill="#0d1117"/>
+  <line x1="0" y1="70" x2="1000" y2="70" stroke="#21262d" stroke-width="1"/>
+  <rect x="16" y="44" width="128" height="22" rx="5" fill="#1f2937" stroke="#d97757" stroke-opacity="0.6" stroke-width="1"/>
+  <text x="80" y="59" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#f8fafc">1: auth-fix*</text>
+  <rect x="152" y="44" width="110" height="22" rx="5" fill="#161b22"/>
+  <text x="207" y="59" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#8b949e">2: crawler</text>
+  <text x="980" y="59" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#8b949e">ctx 42%  •  60fps  •  grounding: strict</text>
+
+  <!-- Workflow Card -->
+  <rect x="20" y="84" width="960" height="106" rx="8" fill="#131924" stroke="#263042" stroke-width="1"/>
+  <text x="36" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#eb9f7f">/workflow bugfix</text>
+  <text x="190" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#8b949e">checkpoint #04  •  horizon 3/3</text>
+  <rect x="780" y="95" width="180" height="8" rx="4" fill="#1f2937"/>
+  <rect x="780" y="95" width="150" height="8" rx="4" fill="url(#accent)"/>
+
+  <text x="36" y="132" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#4ade80">✓</text>
+  <text x="54" y="132" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#cbd5e1">1. Grounding snapshot &amp; read-before-edit (src/auth.js, tests/auth.test.js)</text>
+
+  <text x="36" y="154" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#4ade80">✓</text>
+  <text x="54" y="154" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#cbd5e1">2. Stage word-level patch in atomic TX journal</text>
+
+  <text x="36" y="176" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#38bdf8">●</text>
+  <text x="54" y="176" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#f8fafc">3. Auto-verify syntax + run targeted tests (18/18 passing)</text>
+
+  <!-- Word-Level Diff Card -->
+  <rect x="20" y="204" width="960" height="148" rx="8" fill="#0f141d" stroke="#263042" stroke-width="1"/>
+  <rect x="20" y="204" width="960" height="28" rx="8" fill="#161d29"/>
+  <line x1="20" y1="232" x2="980" y2="232" stroke="#263042" stroke-width="1"/>
+  <text x="36" y="222" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600" fill="#e2e8f0">src/auth.js</text>
+  <text x="140" y="222" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#8b949e">hunk @@ -41,4 +41,4 @@</text>
+  <text x="964" y="222" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#4ade80">+1 -1  •  TX staged</text>
+
+  <!-- Diff lines -->
+  <text x="36" y="256" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#64748b">41</text>
+  <text x="66" y="256" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#94a3b8">  function requireAuth(req, res, next) {</text>
+
+  <rect x="24" y="266" width="952" height="22" fill="#451a1a" fill-opacity="0.55"/>
+  <rect x="220" y="268" width="218" height="18" rx="3" fill="#991b1b" fill-opacity="0.75"/>
+  <text x="36" y="281" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#f87171">42 -</text>
+  <text x="72" y="281" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#fecaca">const token = req.headers.authorization;</text>
+
+  <rect x="24" y="290" width="952" height="22" fill="#143321" fill-opacity="0.6"/>
+  <rect x="176" y="292" width="298" height="18" rx="3" fill="#166534" fill-opacity="0.8"/>
+  <text x="36" y="305" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#4ade80">42 +</text>
+  <text x="72" y="305" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#bbf7d0">const token = parseBearer(req.headers.authorization);</text>
+
+  <text x="36" y="329" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#64748b">43</text>
+  <text x="66" y="329" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#94a3b8">  if (!token) return res.status(401).json({ error: 'unauthorized' });</text>
+
+  <!-- Atomic TX Commit Banner -->
+  <rect x="20" y="364" width="960" height="34" rx="7" fill="#0f291e" stroke="#22c55e" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="36" y="385" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600" fill="#4ade80">✓ Atomic TX #04 committed</text>
+  <text x="232" y="385" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#cbd5e1">2 files applied  •  node --check OK  •  18/18 tests pass  (/undo to revert)</text>
+
+  <!-- Mode-Colored Composer -->
+  <rect x="20" y="412" width="960" height="68" rx="10" fill="#141a24" stroke="#d97757" stroke-width="1.5"/>
+  <rect x="34" y="427" width="64" height="22" rx="5" fill="#d97757" fill-opacity="0.2" stroke="#d97757" stroke-width="1"/>
+  <text x="66" y="442" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#eb9f7f">BUILD</text>
+
+  <text x="112" y="442" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#f8fafc">&gt; fix bearer parsing in</text>
+  <rect x="296" y="427" width="94" height="20" rx="4" fill="#1e3a5f"/>
+  <text x="302" y="441" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#7dd3fc">@src/auth.js</text>
+  <text x="398" y="442" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#f8fafc">and verify</text>
+  <rect x="484" y="427" width="142" height="20" rx="4" fill="#1e3a5f"/>
+  <text x="490" y="441" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#7dd3fc">@tests/auth.test.js</text>
+
+  <text x="34" y="468" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#8b949e">autocomplete:  @src/auth.js   @src/auth-utils.js   @tests/auth.test.js</text>
+
+  <!-- Footer Keybinds -->
+  <text x="24" y="502" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">Tab mode  •  @ file/dir  •  / commands (70+)  •  Ctrl+Z pause  •  Ctrl+R history  •  /undo rollback</text>
+</svg>

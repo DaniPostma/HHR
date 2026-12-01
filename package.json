@@ -1,6 +1,6 @@
 {
   "name": "hhr-ai",
-  "version": "3.5.2",
+  "version": "3.5.3",
   "description": "hhr-ai \u2014 Hyper-Horizon Reasoning terminal coding assistant with multi-session TUI, live workflow orchestration, AST repair, LSP multiplexing, bytecode VM verification, hybrid BM25/fuzzy search, and adaptive multi-provider routing.",
   "main": "src/index.js",
   "bin": {
@@ -160,15 +160,21 @@
     "hybrid-search",
     "bm25",
     "bytecode-vm",
-    "developer-tools"
+    "developer-tools",
+    "mcp",
+    "multi-agent",
+    "llm",
+    "cpp20",
+    "local-llm",
+    "ai-coding-assistant"
   ],
   "homepage": "https://danipostma.nl/hhr",
   "bugs": {
-    "url": "https://danipostma.nl/hhr"
+    "url": "https://github.com/DaniPostma/HHR/issues"
   },
   "repository": {
     "type": "git",
-    "url": "https://danipostma.nl/tui"
+    "url": "https://github.com/DaniPostma/HHR.git"
   },
   "author": "Dani Postma <https://danipostma.nl>",
   "license": "MIT",

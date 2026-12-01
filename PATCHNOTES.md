@@ -2,6 +2,12 @@
 
 History older than 1.3.6 is not recorded in this checkout. The 1.3.6 notes below come from the existing release notes in the application.
 
+## 3.5.3
+
+- **GitHub Open-Source Release & MIT License**: Prepared repository for public release on GitHub (`DaniPostma/HHR`) under the MIT license with `CONTRIBUTING.md` and issue templates.
+- **Documentation & CI**: Added `docs/` guides (architecture, CLI & commands, providers & config, workflows & grounding, native builds) and GitHub Actions CI workflows for Node.js (18, 20, 22) and C++20 `hhr-studio`.
+- **Release Polish & CLI Reliability**: Rebuilt `--crawl` for cleaner reliability, refined CLI run/output formatting and GTK chrome, and updated release metadata/manifests to `3.5.3`.
+
 ## 2.5.1 "Steady"
 
 - **Fewer failed tool calls**: sloppy JSON from models is repaired; cut-off arguments are rejected safely.
