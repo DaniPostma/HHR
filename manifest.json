@@ -1,6 +1,6 @@
 {
   "version": "3.5.3",
-  "generatedAt": "2026-12-01T01:40:09.777Z",
+  "generatedAt": "2026-12-01T01:44:56.721Z",
   "files": {
     ".github/ISSUE_TEMPLATE/bug_report.md": "5c3d20656fa83b9c0ed3f98b419cbdbaf450518ee98fb0bf651a36d78583ea48",
     ".github/ISSUE_TEMPLATE/feature_request.md": "e71cc3c1c924b182acaa462d2ccbb1a85a29a7e4fe9a1375f39a76bb76b75396",
@@ -562,7 +562,7 @@
     "src/workflows/presets.js": "037ee71bf863da035c78af7409a7af5e0e69b0c806300d11fe016bf9e2312fcf",
     "src/workflows/scheduler.js": "e911813094cd81753298be87534076490fc1657a8dc3ec85b3617306c9579ec3",
     "src/worktree.js": "e91d7c5691a1e3e249bf3928db56427d88fb2deb6088a7092cac1711811d2333",
-    "tests/run-tests.js": "d4fed9789e89d864a223f04b060321e81c81db4f9c0f4e34435c85d5143e7f5e",
+    "tests/run-tests.js": "f10fee3d587959051926013777b410976137cb9086162d265c2f82c44e00c7b9",
     "tests/studio/test_agent_tools_ui.cpp": "983fbe9d498010f7e8b7cb178fd01ccdcf5f2224bdb5ad80d716dbd5c6d01892",
     "tests/studio/test_core_theme.cpp": "6cfb0e6eaa0f3933549f2610f1fa599312ca8e6d5b1ebb5fd84824ca9ffa24b8",
     "tests/studio/test_docking_onboarding.cpp": "35d0815196c5cb559c4abaf10ffe9ae50729a792dc4a0b0f442d24f618f3620c",

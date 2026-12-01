@@ -444,7 +444,7 @@ const cliCheck = execFileSync(process.execPath, [path.join(root, 'bin/hhr.js'), 
   encoding: 'utf8',
   env: { ...process.env, HHR_REPO_DIR: root },
 });
-assert.ok(cliCheck.includes('hhr v3.'));
+assert.match(cliCheck, /^hhr v\d+\.\d+\.\d+/m);
 
 // 20. Animated Warm Gold/Amber Frosted-Backdrop Update Modal (src/ui/update-modal.js)
 const { createParticleField, renderUpdateModalOverlay } = require('../src/ui/update-modal');
