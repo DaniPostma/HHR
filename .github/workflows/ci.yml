@@ -36,6 +36,9 @@ jobs:
       - name: Lint
         run: npm run lint:all
 
+      - name: Install python3-tk for GUI bridge tests
+        run: sudo apt-get update && sudo apt-get install -y python3-tk
+
       - name: Run tests
         env:
           COLORTERM: truecolor

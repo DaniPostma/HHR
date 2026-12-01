@@ -1,11 +1,11 @@
 {
   "version": "3.5.3",
-  "generatedAt": "2026-12-01T01:51:01.044Z",
+  "generatedAt": "2026-12-01T01:52:28.034Z",
   "files": {
     ".github/ISSUE_TEMPLATE/bug_report.md": "5c3d20656fa83b9c0ed3f98b419cbdbaf450518ee98fb0bf651a36d78583ea48",
     ".github/ISSUE_TEMPLATE/feature_request.md": "e71cc3c1c924b182acaa462d2ccbb1a85a29a7e4fe9a1375f39a76bb76b75396",
     ".github/PULL_REQUEST_TEMPLATE.md": "a33d58f6ae9ebce0f1f34f3b9ab94758d3fe7b98cceb4ab99ab4e3a66e9c3a60",
-    ".github/workflows/ci.yml": "ecec109aa4f496cf50a31bfa4a35c3a4820b37dc46873a9bba77b770789a4d3e",
+    ".github/workflows/ci.yml": "88e6a77e667bb26408371c9414d556bfd52b3e83fdd80de19f50562ff9cfbc42",
     ".gitignore": "b10f0111ef865a2a8b58267180aec0f2078dc2818026182e79e5c5af1781feb7",
     "CHANGELOG": "fa27fe253cc81672e8cf5fde27e2621d11439d421117ea892a9275fb868a6762",
     "CHANGES.md": "19601c118a6e3d96aade204b61e3cc9ad8bf183b9b6594eefd40f26cb4846ca3",
