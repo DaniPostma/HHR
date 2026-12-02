@@ -126,6 +126,14 @@ function buildEfficiencyNudge(guard, roundIndex = 0) {
   return null;
 }
 
+function stableSerialize(value) {
+  if (value === undefined) return 'undefined';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => stableSerialize(item)).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableSerialize(value[k])}`).join(',')}}`;
+}
+
 // deterministic key builder so `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` hit the exact same cache slot
 function canonicalCacheKey(toolName, args) {
   const safe = args && typeof args === 'object' ? args : {};
@@ -134,9 +142,8 @@ function canonicalCacheKey(toolName, args) {
   for (let i = 0; i < keys.length; i += 1) {
     const k = keys[i];
     const v = safe[k];
-    // stringify nested objects deterministically instead of trusting raw JSON.stringify key order
     if (v && typeof v === 'object') {
-      try { pairs.push(`${k}=${JSON.stringify(v)}`); } catch (_) { pairs.push(`${k}=?`); }
+      try { pairs.push(`${k}=${stableSerialize(v)}`); } catch (_) { pairs.push(`${k}=?`); }
     } else {
       pairs.push(`${k}=${String(v)}`);
     }
@@ -157,7 +164,7 @@ function pruneExpiredCacheEntries(guard, nowMs = Date.now()) {
   return removed;
 }
 
-// returns cached read-only result if fresh and no mutation happened since it was stored
+// returns cached read-only result if fresh, unmodified on disk, and no mutation happened since it was stored
 function lookupCachedReadResult(guard, toolName, args) {
   if (!guard || !CACHEABLE_READ_TOOLS.has(toolName)) return null;
   const key = canonicalCacheKey(toolName, args);
@@ -166,6 +173,19 @@ function lookupCachedReadResult(guard, toolName, args) {
   if (Date.now() - hit.ts > CACHE_TTL_MS) {
     guard.readCache.delete(key);
     return null;
+  }
+  // validate live mtime/size for read_file so external edits or concurrent agent collisions never serve stale bytes
+  if (toolName === 'read_file' && hit.absPath && hit.mtimeMs != null) {
+    try {
+      const st = fs.statSync(hit.absPath);
+      if (!st.isFile() || st.mtimeMs !== hit.mtimeMs || st.size !== hit.size) {
+        guard.readCache.delete(key);
+        return null;
+      }
+    } catch (_) {
+      guard.readCache.delete(key);
+      return null;
+    }
   }
   guard.readCacheHits += 1;
   guard.tokensSavedEst += estimateTokenCount(hit.result && hit.result.result);
@@ -184,7 +204,19 @@ function storeCachedReadResult(guard, toolName, args, result) {
       if (oldestKey !== undefined) guard.readCache.delete(oldestKey);
     }
   }
-  guard.readCache.set(key, { ts: Date.now(), result });
+  let absPath = '';
+  let mtimeMs = null;
+  let size = null;
+  if (toolName === 'read_file') {
+    absPath = extractTargetFilePath(args, guard.cwd);
+    if (absPath) {
+      try {
+        const st = fs.statSync(absPath);
+        if (st.isFile()) { mtimeMs = st.mtimeMs; size = st.size; }
+      } catch (_) {}
+    }
+  }
+  guard.readCache.set(key, { ts: Date.now(), result, absPath, mtimeMs, size });
 }
 
 // wipes read cache whenever a file edit or shell command might have altered workspace state
@@ -332,20 +364,17 @@ function checkPathGrounding(guard, toolName, args) {
   if (!guard || !args || typeof args !== 'object') return { ok: true };
   const target = args.Path || args.path || args.file || args.target_file || args.TargetFile;
   if (!target || typeof target !== 'string') return { ok: true };
-  if (toolName === 'write_file') {
-    recordVerifiedPath(guard, target);
-    return { ok: true };
-  }
   if (toolName !== 'read_file' && toolName !== 'edit_file' && toolName !== 'replace_file_content') {
     return { ok: true };
   }
   const abs = path.isAbsolute(target) ? target : path.resolve(guard.cwd, target);
-  if (guard.verifiedPaths.has(abs)) return { ok: true };
   try {
     if (fs.existsSync(abs)) {
       recordVerifiedPath(guard, abs);
       return { ok: true };
     }
+    guard.verifiedPaths.delete(abs);
+    guard.verifiedPaths.delete(target);
   } catch (_) {
     return { ok: true };
   }
@@ -443,6 +472,10 @@ function extractShellCwd(args, fallbackCwd) {
   return path.isAbsolute(raw) ? raw : path.resolve(fallbackCwd, raw);
 }
 
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
 // collapses multiple sequential shell calls (including `cd foo` + `cmake` + `npm test`) into ONE && chain
 function buildChainedShellCommand(cmdItems, defaultCwd) {
   const parts = [];
@@ -453,7 +486,7 @@ function buildChainedShellCommand(cmdItems, defaultCwd) {
     let rawCmd = extractShellCommandString(item.args);
     if (!rawCmd) continue;
     if (itemCwd !== activeDir) {
-      parts.push(`cd ${JSON.stringify(itemCwd)}`);
+      parts.push(`cd ${shellQuote(itemCwd)}`);
       activeDir = itemCwd;
     }
     rawCmd = rawCmd.replace(/;+\s*$/, '').trim();
@@ -464,7 +497,7 @@ function buildChainedShellCommand(cmdItems, defaultCwd) {
       if (stages.length > 1) rawCmd = `{ ${rawCmd}; }`;
     }
     const pureCd = rawCmd.match(/^cd\s+(.+)$/);
-    if (pureCd && !rawCmd.includes('&&') && !rawCmd.includes(';')) {
+    if (pureCd && !rawCmd.includes('&&') && !rawCmd.includes(';') && !rawCmd.includes('||') && !rawCmd.includes('|')) {
       const targetDir = pureCd[1].trim().replace(/^['"]|['"]$/g, '');
       activeDir = path.isAbsolute(targetDir) ? targetDir : path.resolve(activeDir, targetDir);
       parts.push(rawCmd);
@@ -478,11 +511,16 @@ function buildChainedShellCommand(cmdItems, defaultCwd) {
 // scans one round's tool calls and merges consecutive run_command calls into a single execution
 async function coalesceShellCallsInRound(normalizedCalls, preparedResults, guard, runToolCallFn, parseArgsFn, stepFn, ctx) {
   if (!Array.isArray(normalizedCalls) || normalizedCalls.length < 2) return 0;
+  const opts = ctx && typeof ctx === 'object' ? ctx : {};
+  if (Number.isFinite(opts.maxRemaining) && opts.maxRemaining <= 0) return 0;
+  const startAt = Number.isInteger(opts.startIndex) && opts.startIndex >= 0 ? opts.startIndex : 0;
+  const stopAtNonShell = opts.stopAtNonShell === true;
   let savedCount = 0;
-  let i = 0;
+  let i = startAt;
   while (i < normalizedCalls.length) {
     const cur = normalizedCalls[i];
     if (!cur || !cur.parts || cur.parts.name !== 'run_command' || preparedResults.has(i)) {
+      if (stopAtNonShell) break;
       i += 1;
       continue;
     }
@@ -499,19 +537,27 @@ async function coalesceShellCallsInRound(normalizedCalls, preparedResults, guard
       j += 1;
     }
     if (group.length < 2) {
+      if (stopAtNonShell) break;
       i = Math.max(i + 1, j);
       continue;
     }
     const baseCwd = (guard && guard.cwd) || process.cwd();
-    const chainedCmd = buildChainedShellCommand(group, baseCwd);
+    const firstCwd = extractShellCwd(group[0].args, baseCwd);
+    const sameCwd = group.every((g) => extractShellCwd(g.args, baseCwd) === firstCwd);
+    const chainCwd = sameCwd ? firstCwd : baseCwd;
+    const chainedCmd = buildChainedShellCommand(group, chainCwd);
     if (!chainedCmd) {
+      if (stopAtNonShell) break;
       i = j;
       continue;
     }
     const lead = group[0];
     const mergedArgs = { ...lead.args };
+    delete mergedArgs.cmd;
+    mergedArgs.command = chainedCmd;
     if ('CommandLine' in mergedArgs) mergedArgs.CommandLine = chainedCmd;
-    else mergedArgs.command = chainedCmd;
+    if (sameCwd && lead.args.cwd) mergedArgs.cwd = lead.args.cwd;
+    else if (!sameCwd) mergedArgs.cwd = baseCwd;
     const mergedParts = {
       ...lead.item.parts,
       rawArguments: JSON.stringify(mergedArgs),
@@ -532,7 +578,7 @@ async function coalesceShellCallsInRound(normalizedCalls, preparedResults, guard
         command: chainedCmd,
       });
     }
-    const mergedResult = await runToolCallFn(mergedCall, lead.index, ctx.onToolCall, stepFn, mergedParts, ctx.toolRunOptions);
+    const mergedResult = await runToolCallFn(mergedCall, lead.index, opts.onToolCall, stepFn, mergedParts, opts.toolRunOptions);
     preparedResults.set(lead.index, mergedResult);
     for (let k = 1; k < group.length; k += 1) {
       const follower = group[k];
@@ -541,6 +587,7 @@ async function coalesceShellCallsInRound(normalizedCalls, preparedResults, guard
         ...mergedResult,
         id: follower.item.parts.id,
         coalescedInto: lead.item.parts.id,
+        args: follower.args,
         result: mergedText,
         content: mergedText,
       });
@@ -551,6 +598,7 @@ async function coalesceShellCallsInRound(normalizedCalls, preparedResults, guard
       guard.coalescedShellSaved += delta;
       invalidateReadCache(guard, 'run_command');
     }
+    if (stopAtNonShell) break;
     i = j;
   }
   return savedCount;
@@ -592,19 +640,20 @@ function compactToolResultForHistory(toolName, args, rawText, maxChars = 12000, 
     text = summarizeBuildLogNoise(text);
   }
   if (text.length > maxChars) {
+    const readHint = toolName === 'read_file' ? '; call read_file with start_line/end_line to inspect omitted lines' : '';
     const lines = text.split('\n');
     if (lines.length > 160) {
       const head = lines.slice(0, 65).join('\n');
       const tail = lines.slice(-85).join('\n');
       const omitted = lines.length - 150;
-      const joined = `${head}\n\n[... ${omitted} middle lines omitted to save tokens ...]\n\n${tail}`;
+      const joined = `${head}\n\n[... ${omitted} middle lines omitted to save tokens${readHint} ...]\n\n${tail}`;
       text = joined.length <= maxChars ? joined : text;
     }
     if (text.length > maxChars) {
       const headChars = Math.floor(maxChars * 0.42);
-      const tailChars = Math.max(200, maxChars - headChars - 80);
+      const tailChars = Math.max(200, maxChars - headChars - 120);
       const dropped = text.length - headChars - tailChars;
-      text = `${text.slice(0, headChars)}\n\n[... ${dropped} chars omitted to save tokens ...]\n\n${text.slice(-tailChars)}`;
+      text = `${text.slice(0, headChars)}\n\n[... ${dropped} chars omitted to save tokens${readHint} ...]\n\n${text.slice(-tailChars)}`;
     }
   }
   if (guard && orig.length > text.length) {
@@ -613,14 +662,61 @@ function compactToolResultForHistory(toolName, args, rawText, maxChars = 12000, 
   return text;
 }
 
+function readRangeOf(args) {
+  if (!args || typeof args !== 'object') return { start: null, end: null };
+  const s = Number.isInteger(args.start_line) && args.start_line >= 1 ? args.start_line : null;
+  const e = Number.isInteger(args.end_line) && args.end_line >= 1 ? args.end_line : null;
+  return { start: s, end: e };
+}
+
+function readRangeCovers(newer, older) {
+  if (newer.start == null && newer.end == null) return true;
+  if (older.start == null && older.end == null) return false;
+  if (newer.start === older.start && newer.end === older.end) return true;
+  if (newer.start != null && newer.end != null && older.start != null && older.end != null) {
+    return newer.start <= older.start && newer.end >= older.end;
+  }
+  if (newer.start != null && newer.end == null && older.start != null) {
+    return newer.start <= older.start;
+  }
+  return false;
+}
+
+function extractMutationTargetPaths(toolName, args, cwd) {
+  const out = new Set();
+  const single = extractTargetFilePath(args, cwd);
+  if (single) out.add(single);
+  if (toolName === 'apply_patch' && args && typeof args.patch === 'string') {
+    const m = args.patch.match(/^\*\*\* (?:Update|Add) File: (.+)$/m);
+    if (m && m[1].trim()) {
+      const p = m[1].trim();
+      out.add(path.isAbsolute(p) ? p : path.resolve(cwd, p));
+    }
+  }
+  if (toolName === 'apply_multi' && args && Array.isArray(args.edits)) {
+    for (let i = 0; i < args.edits.length; i += 1) {
+      const ep = extractTargetFilePath(args.edits[i], cwd);
+      if (ep) out.add(ep);
+    }
+  }
+  return out;
+}
+
 // replaces earlier read_file tool outputs for the same file in messages so stale copies don't bloat cache reads
-function dedupeStaleReadsInMessages(messages, guard, toolName, args) {
+function dedupeStaleReadsInMessages(messages, guard, toolName, args, excludeCallId = null) {
   if (!Array.isArray(messages) || !guard) return 0;
-  if (toolName !== 'read_file' && toolName !== 'edit_file' && toolName !== 'write_file' && toolName !== 'replace_file_content') {
+  if (toolName !== 'read_file' && toolName !== 'edit_file' && toolName !== 'write_file'
+    && toolName !== 'replace_file_content' && toolName !== 'apply_patch' && toolName !== 'apply_multi') {
     return 0;
   }
-  const targetAbs = extractTargetFilePath(args, guard.cwd);
-  if (!targetAbs) return 0;
+  const targetPaths = toolName === 'read_file'
+    ? (() => {
+      const p = extractTargetFilePath(args, guard.cwd);
+      return p ? new Set([p]) : new Set();
+    })()
+    : extractMutationTargetPaths(toolName, args, guard.cwd);
+  if (targetPaths.size === 0) return 0;
+  const newRange = toolName === 'read_file' ? readRangeOf(args) : null;
   const staleCallIds = new Set();
   for (let i = 0; i < messages.length; i += 1) {
     const m = messages[i];
@@ -629,11 +725,14 @@ function dedupeStaleReadsInMessages(messages, guard, toolName, args) {
       const tc = m.tool_calls[j];
       const fnName = tc && tc.function && tc.function.name;
       if (fnName !== 'read_file') continue;
+      if (excludeCallId && tc.id === excludeCallId) continue;
       try {
         const tcArgs = JSON.parse(tc.function.arguments || '{}');
-        if (extractTargetFilePath(tcArgs, guard.cwd) === targetAbs && tc.id) {
-          staleCallIds.add(tc.id);
-        }
+        const tcPath = extractTargetFilePath(tcArgs, guard.cwd);
+        if (!tcPath || !targetPaths.has(tcPath) || !tc.id) continue;
+        // when paging through a large file with start_line/end_line, keep non-overlapping chunks intact
+        if (toolName === 'read_file' && !readRangeCovers(newRange, readRangeOf(tcArgs))) continue;
+        staleCallIds.add(tc.id);
       } catch (_) {}
     }
   }
@@ -646,7 +745,8 @@ function dedupeStaleReadsInMessages(messages, guard, toolName, args) {
       const saved = estimateTokenCount(m.content) - 18;
       if (saved > 0) guard.tokensSavedEst += saved;
       guard.staleReadsPruned += 1;
-      m.content = `[Superseded read_file(${path.basename(targetAbs)}) — omitted to save cache-read tokens]`;
+      const firstTarget = targetPaths.values().next().value;
+      m.content = `[Superseded read_file(${path.basename(firstTarget)}) — omitted to save cache-read tokens]`;
       replaced += 1;
     }
   }
@@ -676,14 +776,19 @@ function pruneOldToolOutputsInPlace(messages, guard, keepNewestTools = 8) {
   return pruned;
 }
 
-// updates a single trailing guard note in-place instead of pushing duplicate system messages into prefix
+// updates a trailing guard note only if already at the tail, preserving historical prefix bytes for KV prompt caching
 function upsertGuardNoteInMessages(messages, noteText) {
   if (!Array.isArray(messages) || !noteText) return;
+  const last = messages[messages.length - 1];
+  if (last && last.role === 'system' && last._hhrGuardNote) {
+    last.content = noteText;
+    return;
+  }
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
     if (m && m.role === 'system' && m._hhrGuardNote) {
-      m.content = noteText;
-      return;
+      if (m.content === noteText) return;
+      break;
     }
   }
   messages.push({ role: 'system', content: noteText, _hhrGuardNote: true });
@@ -724,29 +829,75 @@ function buildPreEditGroundingHeader(guard, rawTarget) {
   }
 }
 
+function scanLinesForSanity(lines, issues, prefixChar) {
+  let hasConflictBoundary = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const ln = lines[i];
+    if (prefixChar) {
+      if (!ln.startsWith(prefixChar) || ln.startsWith('+++')) continue;
+    }
+    const body = prefixChar ? ln.slice(1) : ln;
+    if (/^(?:<{7}(?:\s|$)|>{7}(?:\s|$))/.test(body)) {
+      hasConflictBoundary = true;
+    } else if (/TODO:\s*implement|FIXME:\s*stub/i.test(body)) {
+      issues.push(`Leftover placeholder in diff: ${body.slice(0, 80).trim()}`);
+    }
+  }
+  if (hasConflictBoundary) {
+    issues.push('Git conflict marker found in diff');
+  }
+}
+
 // runs a fast local git diff sanity scan before final answer to catch placeholders, conflict markers, or broken relative requires
-function runDiffSanityCheck(cwd = process.cwd()) {
+function runDiffSanityCheck(cwd = process.cwd(), changedPaths = null) {
   const { execFileSync } = require('node:child_process');
   try {
-    const diff = execFileSync('git', ['diff', '--unified=0', '--no-color'], {
-      cwd,
+    const base = path.resolve(cwd || process.cwd());
+    const relTargets = [];
+    if (Array.isArray(changedPaths) && changedPaths.length > 0) {
+      const seen = new Set();
+      for (const raw of changedPaths) {
+        if (!raw || typeof raw !== 'string') continue;
+        const abs = path.isAbsolute(raw) ? raw : path.resolve(base, raw);
+        const rel = path.relative(base, abs);
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+        if (!seen.has(rel)) { seen.add(rel); relTargets.push(rel); }
+      }
+    }
+    const diffArgs = ['diff', '--unified=0', '--no-color'];
+    if (relTargets.length > 0) diffArgs.push('--', ...relTargets);
+    const diff = execFileSync('git', diffArgs, {
+      cwd: base,
       encoding: 'utf8',
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    if (!diff || !diff.trim()) return { ok: true, issues: [] };
     const issues = [];
-    const lines = diff.split('\n');
-    for (let i = 0; i < lines.length; i += 1) {
-      const ln = lines[i];
-      if (!ln.startsWith('+') || ln.startsWith('+++')) continue;
-      if (/^(?:\+<<<<<<<|\+=======|\+>>>>>>>)/.test(ln)) {
-        issues.push('Git conflict marker found in diff');
-      } else if (/TODO:\s*implement|FIXME:\s*stub/i.test(ln)) {
-        issues.push(`Leftover placeholder in diff: ${ln.slice(1, 80).trim()}`);
+    if (diff && diff.trim()) {
+      scanLinesForSanity(diff.split('\n'), issues, '+');
+    }
+    // also inspect newly created untracked target files not yet visible in `git diff`
+    if (relTargets.length > 0) {
+      let untrackedOut = '';
+      try {
+        untrackedOut = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '--', ...relTargets], {
+          cwd: base,
+          encoding: 'utf8',
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+      } catch (_) {}
+      const untracked = untrackedOut.split(/\r?\n/).filter(Boolean);
+      for (const rel of untracked) {
+        try {
+          const full = path.join(base, rel);
+          const st = fs.statSync(full);
+          if (!st.isFile() || st.size > 512 * 1024) continue;
+          scanLinesForSanity(fs.readFileSync(full, 'utf8').split(/\r?\n/), issues, '');
+        } catch (_) {}
       }
     }
-    return { ok: issues.length === 0, issues: issues.slice(0, 5) };
+    return { ok: issues.length === 0, issues: Array.from(new Set(issues)).slice(0, 5) };
   } catch (_) {
     return { ok: true, issues: [] };
   }
@@ -781,7 +932,12 @@ function trackSkillUsageRound(skillRuntime, messages, guard, normalizedCalls = [
       try {
         const a = JSON.parse(p.rawArguments || '{}');
         if (a && a.name) touched.push(String(a.name));
-      } catch (_) {}
+      } catch (_) {
+        try {
+          const loose = require('./jsonrepair').parseLoose(p.rawArguments || '{}');
+          if (loose && loose.ok && loose.value && loose.value.name) touched.push(String(loose.value.name));
+        } catch (__) {}
+      }
     }
   }
   const evicted = skillRuntime.tickRound(3, touched);
@@ -818,6 +974,11 @@ function sanitizeToolCallPairs(messages) {
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];
+    if (msg && msg.role === 'tool') {
+      // drop orphaned tool messages that have no matching preceding assistant.tool_calls
+      i += 1;
+      continue;
+    }
     if (!msg || msg.role !== 'assistant' || !Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) {
       out.push(msg);
       i += 1;
@@ -840,8 +1001,10 @@ function sanitizeToolCallPairs(messages) {
     // scan forward until the next assistant message to gather all tool results & any stray system/user notes
     while (j < messages.length && messages[j] && messages[j].role !== 'assistant') {
       const nextMsg = messages[j];
-      if (nextMsg.role === 'tool' && nextMsg.tool_call_id && expectedSet.has(String(nextMsg.tool_call_id))) {
-        matchedTools.set(String(nextMsg.tool_call_id), nextMsg);
+      if (nextMsg.role === 'tool') {
+        if (nextMsg.tool_call_id && expectedSet.has(String(nextMsg.tool_call_id))) {
+          matchedTools.set(String(nextMsg.tool_call_id), nextMsg);
+        }
       } else {
         displaced.push(nextMsg);
       }
