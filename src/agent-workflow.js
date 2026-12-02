@@ -166,6 +166,24 @@ const WORKFLOW_TOOL_FAMILY = {
   find_files: 'read',
   list_files: 'read',
   grep_search: 'read',
+  web_search: 'read',
+  fetch_url: 'read',
+  check_ports: 'read',
+  inspect_deps: 'read',
+  symbol_refs: 'read',
+  analyze_complexity: 'read',
+  inspect_env: 'read',
+  http_probe: 'read',
+  git_insights: 'read',
+  analyze_logs: 'read',
+  map_tests: 'read',
+  assess_diff_risk: 'read',
+  inspect_json_schema: 'read',
+  scan_code_smells: 'read',
+  analyze_call_graph: 'read',
+  security_scan: 'read',
+  release_check: 'read',
+  decide_architecture: 'read',
   edit_file: 'edit',
   write_file: 'edit',
   apply_patch: 'edit',
@@ -248,7 +266,9 @@ function createOrchestratedTurnRunner(runTurnCoreFn) {
   return async function runOrchestratedTurn({
     plan, question, step, model, provider, signal, chunk,
     onToolCall, onUsage, history, subagentBudget, allowSubagents, systemExtra = null, persona = '',
+    thinkingLevel = null, customSystemPrompt = '', customSystemPromptName = '',
   }) {
+    const startedAt = Date.now();
     let graph = null;
     let orchestrator = null;
     const atlas = atlasModules();
@@ -280,6 +300,9 @@ function createOrchestratedTurnRunner(runTurnCoreFn) {
         onUsage,
         model,
         provider,
+        thinkingLevel,
+        customSystemPrompt,
+        customSystemPromptName,
         signal,
         toolsOverride: task.kind === 'research' && researchTools.length ? researchTools : undefined,
         subagentBudget,
@@ -357,11 +380,22 @@ function createOrchestratedTurnRunner(runTurnCoreFn) {
       lines.push(`${mark} ${task.id} ${task.title}${detail}`);
     }
     step({ phase: 'done', text: `answered via task graph (${outcome.done}/${outcome.total} steps done)` });
+    step({
+      phase: 'turn-summary',
+      rounds: outcome.done + outcome.failed,
+      toolCalls: 0,
+      filesChanged: 0,
+      thinkingChars: 0,
+      durationMs: Math.max(0, Date.now() - startedAt),
+    });
     step({ phase: 'workflow', stage: 'summarize' });
+    const repairedSet = new Set(Array.isArray(outcome.repaired) ? outcome.repaired : []);
+    const hasUnrepairedFailure = graph.all().some((t) => t.status === 'failed' && !repairedSet.has(t.id))
+      || (Array.isArray(outcome.blocked) && outcome.blocked.length > 0);
     return {
       answer: lines.join('\n'),
       route: lastRoute,
-      verified: anyVerified,
+      verified: Boolean(anyVerified && !hasUnrepairedFailure),
       graph: { summary: { total: outcome.total, done: outcome.done, failed: outcome.failed, blocked: outcome.blocked.length, repaired: outcome.repaired.length }, tasks: graph.all() },
     };
   };
