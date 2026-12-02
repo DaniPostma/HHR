@@ -257,12 +257,24 @@ function createHhr2Orchestrator(options = {}) {
   let activeAbort = null;
   let activePromise = null;
 
+  const listeners = new Set();
+
+  function subscribe(fn) {
+    if (typeof fn !== 'function') return () => {};
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  }
+
   function emit(ev) {
     const record = store.appendEvent(ev);
     eventHistory.push(record);
     if (eventHistory.length > 300) eventHistory.shift();
+    const snap = getSnapshot();
     if (typeof options.onEvent === 'function') {
-      try { options.onEvent(record, getSnapshot()); } catch (_) {}
+      try { options.onEvent(record, snap); } catch (_) {}
+    }
+    for (const fn of listeners) {
+      try { fn(record, snap); } catch (_) {}
     }
     return record;
   }
@@ -529,6 +541,7 @@ function createHhr2Orchestrator(options = {}) {
     approveGate,
     cancel,
     retryFailed,
+    subscribe,
     getSnapshot,
     syncSnapshot,
   };
