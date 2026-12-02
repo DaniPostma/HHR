@@ -315,6 +315,7 @@ async function runInteractiveHhr2Tui({ orchestrator, model, branch, noColor, onL
   };
 
   process.stdin.on('data', onData);
+  const unsub = typeof orchestrator.subscribe === 'function' ? orchestrator.subscribe(() => paint()) : () => {};
   const interval = setInterval(paint, 120);
   if (typeof interval.unref === 'function') interval.unref();
 
@@ -324,6 +325,7 @@ async function runInteractiveHhr2Tui({ orchestrator, model, branch, noColor, onL
     await finishSignal;
     paint();
   } finally {
+    unsub();
     clearInterval(interval);
     process.stdin.off('data', onData);
     try { if (typeof process.stdin.setRawMode === 'function') process.stdin.setRawMode(Boolean(prevRaw)); } catch (_) {}
