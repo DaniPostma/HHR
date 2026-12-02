@@ -8,6 +8,7 @@ const {
   MAX_LADDER_RUNGS,
   MAX_LADDER_ESCALATIONS_PER_TURN,
   READ_ONLY_TOOL_NAMES,
+  normalizeToolInvocation,
   parseArguments,
   toolCallParts,
   resultContent,
@@ -28,9 +29,16 @@ function createToolRunner(runTurnFn) {
     if (tasks.length > options.budget.remaining) throw new Error(`Only ${options.budget.remaining} subagent slot(s) remain for this request.`);
     options.budget.remaining -= tasks.length;
 
+    const subagentTools = Array.isArray(options.readOnlyTools)
+      ? options.readOnlyTools.filter((tool) => {
+        const name = tool && tool.function && tool.function.name;
+        return name !== 'load_skill' && name !== 'unload_skill';
+      })
+      : options.readOnlyTools;
     const settled = await Promise.allSettled(tasks.map(async (task) => {
       const name = task.name.trim().replace(/[\r\n\x00-\x1f]/g, ' ').slice(0, 40);
       let failure = '';
+      let stallDetail = '';
       options.step({ phase: 'subagent-progress', text: `${name}: starting read-only investigation` });
       const turn = await runTurnFn({
         question: `Parent request: ${String(options.parentQuestion || '').slice(0, 3000)}\n\nYour read-only assignment: ${task.task}\n\nReturn concise findings with file paths and line numbers. Do not edit files or run commands.`,
@@ -45,8 +53,9 @@ function createToolRunner(runTurnFn) {
             options.step({ phase: 'subagent-progress', text: `${name}: ${event.text || event.phase}` });
           }
           if (event && event.phase === 'error') failure = String(event.text || 'Gateway error');
+          if (event && event.phase === 'stall') stallDetail = String(event.text || event.reason || 'stalled');
         },
-        toolsOverride: options.readOnlyTools,
+        toolsOverride: subagentTools,
         subagentMode: true,
         readOnlyMode: true,
         allowSubagents: false,
@@ -55,7 +64,8 @@ function createToolRunner(runTurnFn) {
       });
       if (turn && turn.canceled) return { canceled: true, name };
       const answer = String((turn && turn.answer) || '').trim();
-      const summary = answer || (failure ? `Could not complete: ${failure}` : 'Could not complete this investigation.');
+      const reason = failure || stallDetail || (turn && turn.stall && turn.stall.detail) || '';
+      const summary = answer || (reason ? `Could not complete: ${reason}` : 'Could not complete this investigation.');
       options.step({ phase: 'subagent-progress', text: `${name}: ${answer ? 'finished' : 'failed'}` });
       return { ok: Boolean(answer), content: `### ${name}\nAssignment: ${task.task.trim()}\n${summary}` };
     }));
@@ -74,35 +84,41 @@ function createToolRunner(runTurnFn) {
     const startedAt = Date.now();
     const elapsed = () => Math.max(0, Date.now() - startedAt);
     const parts = normalizedParts || toolCallParts(call, index);
-    let args;
+    let parsedRawArgs;
     try {
-      args = parseArguments(parts.rawArguments);
+      parsedRawArgs = parseArguments(parts.rawArguments);
     } catch (error) {
       step({ phase: 'tool', text: `Preparing ${parts.name}`, tool: { id: parts.id, name: parts.name, args: {}, action: 'start', target: process.cwd(), startedAt, summary: toolSummary(parts.name, {}, '') } });
       return { id: parts.id, name: parts.name, args: {}, target: process.cwd(), result: `Invalid arguments: ${error.message}`, ok: false, startedAt, durationMs: elapsed(), summary: toolSummary(parts.name, {}, `Invalid arguments: ${error.message}`) };
     }
 
+    const norm = normalizeToolInvocation(parts.name, parsedRawArgs, execution.availableToolNames || null);
+    const toolName = norm.name;
+    const args = norm.args;
     const target = args.path || args.cwd || process.cwd();
-    step({ phase: 'tool', text: `Preparing ${parts.name}`, tool: { id: parts.id, name: parts.name, args, action: 'start', target, startedAt, summary: toolSummary(parts.name, args, '') } });
-    if (!parts.name || !localTools || typeof localTools.executeTool !== 'function') {
-      return { id: parts.id, name: parts.name, args, target, result: 'This tool is unavailable in the current HHR install.', ok: false, startedAt, durationMs: elapsed(), summary: toolSummary(parts.name, args, 'This tool is unavailable in the current HHR install.') };
+    step({ phase: 'tool', text: `Preparing ${toolName || parts.name}`, tool: { id: parts.id, name: toolName || parts.name, args, action: 'start', target, startedAt, summary: toolSummary(toolName || parts.name, args, '') } });
+    if (!norm.ok) {
+      return { id: parts.id, name: toolName || parts.name, args, target, result: norm.error, ok: false, startedAt, durationMs: elapsed(), summary: toolSummary(toolName || parts.name, args, norm.error) };
     }
-    if (execution.readOnlyMode && !READ_ONLY_TOOL_NAMES.has(parts.name) && parts.name !== 'spawn_subagents') {
+    if (!toolName || !localTools || typeof localTools.executeTool !== 'function') {
+      return { id: parts.id, name: toolName, args, target, result: 'This tool is unavailable in the current HHR install.', ok: false, startedAt, durationMs: elapsed(), summary: toolSummary(toolName, args, 'This tool is unavailable in the current HHR install.') };
+    }
+    if (execution.readOnlyMode && !READ_ONLY_TOOL_NAMES.has(toolName) && toolName !== 'spawn_subagents') {
       return {
         id: parts.id,
-        name: parts.name,
+        name: toolName,
         args,
         target,
         result: 'Plan mode allows inspection tools only; no file or command action was run.',
         ok: false,
         startedAt,
         durationMs: elapsed(),
-        summary: toolSummary(parts.name, args, 'Plan mode allows inspection tools only; no file or command action was run.'),
+        summary: toolSummary(toolName, args, 'Plan mode allows inspection tools only; no file or command action was run.'),
       };
     }
 
     try {
-      if (parts.name === 'spawn_subagents') {
+      if (toolName === 'spawn_subagents') {
         if (!execution.allowSubagents) throw new Error('Nested subagents are disabled.');
         const result = await runSubagents(args, {
           budget: execution.subagentBudget,
@@ -115,49 +131,53 @@ function createToolRunner(runTurnFn) {
           readOnlyTools: execution.readOnlyTools,
         });
         if (result && result.canceled) {
-          return { id: parts.id, name: parts.name, args, target, result: 'Subagent research canceled.', ok: false, canceled: true, startedAt, durationMs: elapsed(), summary: toolSummary(parts.name, args, 'Subagent research canceled.') };
+          return { id: parts.id, name: toolName, args, target, result: 'Subagent research canceled.', ok: false, canceled: true, startedAt, durationMs: elapsed(), summary: toolSummary(toolName, args, 'Subagent research canceled.') };
         }
-        return { id: parts.id, name: parts.name, args, target, result: resultContent(result), ok: result.ok === true, startedAt, durationMs: elapsed(), summary: toolSummary(parts.name, args, result) };
+        return { id: parts.id, name: toolName, args, target, result: resultContent(result), ok: result.ok === true, startedAt, durationMs: elapsed(), summary: toolSummary(toolName, args, result) };
       }
       let denialRedirect = null;
-      const result = await localTools.executeTool(parts.name, args, {
+      const result = await localTools.executeTool(toolName, args, {
         cwd: process.cwd(),
         signal: execution.signal,
         skillRuntime: execution.skillRuntime || null,
+        onStep: step,
         authorize: async (action) => {
+          if (execution.signal && execution.signal.aborted) return false;
           if (typeof onToolCall !== 'function') return false;
           step({
             phase: 'tool-approval',
-            text: action && action.summary ? action.summary : `Approval needed: ${parts.name}`,
-            tool: { id: parts.id, name: parts.name, args, action: 'approval-required', ...(action || {}) },
+            text: action && action.summary ? action.summary : `Approval needed: ${toolName}`,
+            tool: { id: parts.id, name: toolName, args, action: 'approval-required', ...(action || {}) },
           });
           const decision = await onToolCall({
             id: parts.id,
-            name: parts.name,
+            name: toolName,
             args,
             ...(action && typeof action === 'object' ? action : {}),
           });
+          if (execution.signal && execution.signal.aborted) return false;
           const allowed = authorized(decision);
           if (!allowed && decision && typeof decision === 'object' && typeof decision.reason === 'string') {
             denialRedirect = decision.reason;
           }
-          if (allowed) step({ phase: 'tool-running', text: `Running ${parts.name}`, tool: { id: parts.id, name: parts.name, args, action: 'running', target } });
+          if (allowed) step({ phase: 'tool-running', text: `Running ${toolName}`, tool: { id: parts.id, name: toolName, args, action: 'running', target } });
           return allowed;
         },
-        onOutput: (text) => step({ phase: 'tool-output', text, tool: { id: parts.id, name: parts.name, args, action: 'output', target } }),
+        onOutput: (text) => step({ phase: 'tool-output', text, tool: { id: parts.id, name: toolName, args, action: 'output', target } }),
       });
       const succeeded = Boolean(result && result.ok === true);
+      const abortedDuringCall = Boolean(!succeeded && execution.signal && execution.signal.aborted);
       const toolResult = resultContent(result);
       return {
         id: parts.id,
-        name: parts.name,
+        name: toolName,
         args,
         result: toolResult || (succeeded ? '(no output)' : 'Tool returned no result or did not report success.'),
         ok: succeeded,
-        canceled: Boolean(result && result.canceled),
+        canceled: Boolean((result && result.canceled) || abortedDuringCall),
         startedAt,
         durationMs: elapsed(),
-        summary: toolSummary(parts.name, args, toolResult || (succeeded ? '(no output)' : 'Tool returned no result or did not report success.')),
+        summary: toolSummary(toolName, args, toolResult || (succeeded ? '(no output)' : 'Tool returned no result or did not report success.')),
         target,
         diffLines: Array.isArray(result && result.diffLines) ? result.diffLines : undefined,
         skillEvent: result && result.skillEvent ? result.skillEvent : undefined,
@@ -165,7 +185,7 @@ function createToolRunner(runTurnFn) {
         redirectHint: denialRedirect || undefined,
       };
     } catch (error) {
-      return { id: parts.id, name: parts.name, args, target, result: `Tool failed: ${error.message || error}`, ok: false, startedAt, durationMs: elapsed(), summary: toolSummary(parts.name, args, `Tool failed: ${error.message || error}`) };
+      return { id: parts.id, name: toolName, args, target, result: `Tool failed: ${error.message || error}`, ok: false, startedAt, durationMs: elapsed(), summary: toolSummary(toolName, args, `Tool failed: ${error.message || error}`) };
     }
   }
 
@@ -256,7 +276,15 @@ async function runRepairLadderForFailure({
       return { verification, rounds, blocked: false, category, canceled: true };
     }
     if (spec.modelRound && typeof attemptRepairRound === 'function') {
-      try { await attemptRepairRound(spec, diagnosis); } catch (_) {}
+      try {
+        const roundRes = await attemptRepairRound(spec, diagnosis);
+        if (roundRes && roundRes.canceled) {
+          return { verification, rounds, blocked: false, category, canceled: true };
+        }
+      } catch (_) {}
+    }
+    if (signal && signal.aborted) {
+      return { verification, rounds, blocked: false, category, canceled: true };
     }
     priorAttempts.push(`rung ${spec.rung} (${spec.strategy}): ${spec.detail || diagnosis.detail || 'failed'}`);
     verification = await safeVerify();
