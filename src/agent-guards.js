@@ -102,7 +102,9 @@ function verificationKind(command, changedPaths = [], question = '') {
   const stages = source.split(/\s+&&\s+/);
   const actionPattern = /^(?:test|tests|check|checks|lint|typecheck|type-check|validate|verify|build|compile|clippy|vet|audit|ci|format-check|format:check)(?:[._:-].*)?$/i;
   const noOp = /^(?:echo|printf|true|pwd|cd|cat|ls|head|tail|date|sleep|:)$/i;
-  const wrappers = /^(?:npm|pnpm|yarn|bun|npx|node|deno|python(?:3)?|uv|tox|git|cargo|go|dotnet|mvn|gradle|make|just|sh|bash)$/i;
+  const wrappers = /^(?:npm|pnpm|yarn|bun|npx|node|deno|tsx|python(?:3)?|uv|tox|git|cargo|go|dotnet|mvn|gradle|make|cmake|just|sh|bash)$/i;
+  const testScriptWrappers = /^(?:node|deno|bun|tsx|python(?:3)?)$/i;
+  const testScriptPattern = /(?:^|\/)(?:run[-_.]?tests?|test[-_.]?runner|.*(?:\.|[-_])(?:test|spec))\.m?[jt]s$|(?:^|\/)(?:test|tests)\/[^/]+\.(?:m?[jt]s|py)$/i;
   let detected = null;
   for (const stage of stages) {
     const words = stage.match(/(?:[^\s"'`]|"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|`(?:\\.|[^`])*`)+/g) || [];
@@ -110,10 +112,14 @@ function verificationKind(command, changedPaths = [], question = '') {
     if (!clean.length || noOp.test(clean[0].split('/').pop())) continue;
     const executable = clean[0].split('/').pop();
     const directAction = /(?:test|lint|typecheck|validate|verify|build|compile|audit)/i.test(executable) ? executable : null;
-    const action = directAction || (wrappers.test(executable)
+    let action = directAction || (wrappers.test(executable)
       ? clean.slice(1, 5).find((word) => actionPattern.test(word.replace(/^--/, ''))
         || /^(?:vitest|jest|pytest|eslint|stylelint|markdownlint|ruff|mypy|pyright)$/i.test(word))
       : null);
+    if (!action && testScriptWrappers.test(executable)) {
+      const scriptArg = clean.slice(1, 5).find((word) => !word.startsWith('-') && testScriptPattern.test(word));
+      if (scriptArg) action = 'test';
+    }
     if (!action) continue;
     const normalized = action.replace(/^--/, '');
     detected = /test/i.test(normalized) ? 'test'
@@ -128,6 +134,30 @@ function verificationKind(command, changedPaths = [], question = '') {
     || /\b(?:docs?|documentation|release notes)\b/i.test(String(question || '')) && paths.length === 0;
   if (docsOnly && !/diff\s+--check|markdown|documentation|\bdocs?\b/i.test(source)) return null;
   return detected;
+}
+
+function extractChangedPathsFromToolArgs(toolName, args) {
+  const out = [];
+  const seen = new Set();
+  const push = (raw) => {
+    const p = String(raw || '').trim();
+    if (p && !seen.has(p)) { seen.add(p); out.push(p); }
+  };
+  if (args && typeof args === 'object') {
+    push(args.path || args.Path || args.file || args.target_file || args.TargetFile);
+    if (toolName === 'apply_patch' && typeof args.patch === 'string') {
+      const m = args.patch.match(/^\*\*\* (?:Update|Add) File: (.+)$/m);
+      if (m) push(m[1]);
+    }
+    if (toolName === 'apply_multi' && Array.isArray(args.edits)) {
+      for (const edit of args.edits) {
+        if (edit && typeof edit === 'object') {
+          push(edit.path || edit.Path || edit.file || edit.target_file || edit.TargetFile);
+        }
+      }
+    }
+  }
+  return out;
 }
 
 function parseArguments(value) {
@@ -193,6 +223,180 @@ function splitVerifyCommand(input) {
   if (token) parts.push(current);
   if (!parts.length) return null;
   return { command: parts[0], args: parts.slice(1) };
+}
+
+const TOOL_NAME_ALIASES = Object.freeze({
+  view_file: 'read_file',
+  read: 'read_file',
+  cat_file: 'read_file',
+  open_file: 'read_file',
+  create_file: 'write_file',
+  write_to_file: 'write_file',
+  save_file: 'write_file',
+  write: 'write_file',
+  replace_file_content: 'edit_file',
+  str_replace: 'edit_file',
+  str_replace_editor: 'edit_file',
+  patch_file: 'edit_file',
+  edit: 'edit_file',
+  list_dir: 'list_files',
+  ls: 'list_files',
+  dir_list: 'list_files',
+  grep_search: 'search_files',
+  grep: 'search_files',
+  rg: 'search_files',
+  ripgrep: 'search_files',
+  search: 'search_files',
+  glob: 'find_files',
+  find_by_name: 'find_files',
+  glob_files: 'find_files',
+  bash: 'run_command',
+  shell: 'run_command',
+  exec: 'run_command',
+  run_shell_command: 'run_command',
+  terminal: 'run_command',
+});
+
+const PATH_ACCEPTING_TOOLS = new Set([
+  'read_file', 'write_file', 'edit_file', 'list_files', 'search_files', 'find_files',
+  'inspect_deps', 'symbol_refs', 'analyze_complexity', 'git_insights', 'analyze_logs',
+  'map_tests', 'inspect_json_schema', 'scan_code_smells', 'analyze_call_graph', 'security_scan',
+]);
+
+function normalizeToolName(rawName, availableToolNames = null) {
+  const clean = String(rawName || '').trim();
+  if (!clean) return '';
+  const avail = availableToolNames instanceof Set
+    ? availableToolNames
+    : (Array.isArray(availableToolNames) && availableToolNames.length ? new Set(availableToolNames) : null);
+  if (avail && avail.has(clean)) return clean;
+  const mapped = TOOL_NAME_ALIASES[clean] || TOOL_NAME_ALIASES[clean.toLowerCase()];
+  if (mapped && (!avail || avail.has(mapped))) return mapped;
+  return clean;
+}
+
+function promoteAlias(obj, canonicalKey, aliasKeys) {
+  for (let i = 0; i < aliasKeys.length; i += 1) {
+    const k = aliasKeys[i];
+    if (Object.prototype.hasOwnProperty.call(obj, k)) {
+      if (obj[canonicalKey] === undefined && obj[k] !== undefined) {
+        obj[canonicalKey] = obj[k];
+      }
+      delete obj[k];
+    }
+  }
+}
+
+function smallDistance(a, b) {
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 4) return 5;
+  const dp = new Array(lb + 1);
+  for (let j = 0; j <= lb; j += 1) dp[j] = j;
+  for (let i = 1; i <= la; i += 1) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= lb; j += 1) {
+      const tmp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[lb];
+}
+
+function normalizeToolInvocation(rawName, rawArgs, availableToolNames = null) {
+  const avail = availableToolNames instanceof Set
+    ? availableToolNames
+    : (Array.isArray(availableToolNames) && availableToolNames.length ? new Set(availableToolNames) : null);
+  const name = normalizeToolName(rawName, avail);
+  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? { ...rawArgs } : {};
+  if (!name) {
+    return { ok: false, name: '', args, error: 'Missing tool name.' };
+  }
+  if (avail && avail.size > 0 && !avail.has(name) && name !== 'spawn_subagents') {
+    const candidates = Array.from(avail)
+      .map((t) => ({ t, d: smallDistance(name.toLowerCase(), t.toLowerCase()) }))
+      .filter((x) => x.d <= 4 || x.t.includes(name.toLowerCase()) || name.toLowerCase().includes(x.t))
+      .sort((a, b) => a.d - b.d || a.t.localeCompare(b.t))
+      .slice(0, 3)
+      .map((x) => x.t);
+    const hint = candidates.length ? ` Did you mean: ${candidates.join(', ')}?` : '';
+    return {
+      ok: false,
+      name,
+      args,
+      error: `Tool "${name}" is not available.${hint} Available tools: ${Array.from(avail).slice(0, 20).join(', ')}.`,
+    };
+  }
+  if (PATH_ACCEPTING_TOOLS.has(name)) {
+    promoteAlias(args, 'path', ['Path', 'file', 'file_path', 'filePath', 'target_file', 'TargetFile', 'dir', 'directory']);
+  }
+  if (name === 'read_file') {
+    promoteAlias(args, 'start_line', ['startLine', 'from_line']);
+    promoteAlias(args, 'end_line', ['endLine', 'to_line']);
+  } else if (name === 'write_file') {
+    promoteAlias(args, 'content', ['Content', 'text', 'data']);
+  } else if (name === 'edit_file') {
+    promoteAlias(args, 'old_text', ['old_string', 'oldText', 'target_text']);
+    promoteAlias(args, 'new_text', ['new_string', 'newText', 'replacement']);
+    promoteAlias(args, 'replace_all', ['replaceAll']);
+  } else if (name === 'run_command') {
+    promoteAlias(args, 'command', ['CommandLine', 'cmd', 'shell_command']);
+    promoteAlias(args, 'cwd', ['Cwd', 'workdir', 'dir']);
+  } else if (name === 'search_files') {
+    promoteAlias(args, 'query', ['pattern', 'q', 'needle']);
+    promoteAlias(args, 'case_sensitive', ['caseSensitive']);
+    promoteAlias(args, 'context_lines', ['contextLines']);
+    promoteAlias(args, 'max_results', ['maxResults']);
+  } else if (name === 'find_files') {
+    promoteAlias(args, 'pattern', ['query', 'glob']);
+  } else if (name === 'web_search') {
+    promoteAlias(args, 'query', ['q']);
+  } else if (name === 'fetch_url') {
+    promoteAlias(args, 'url', ['uri', 'href']);
+  }
+
+  const requireNonEmptyString = (key) => typeof args[key] === 'string' && args[key].trim().length > 0;
+  if (name === 'read_file' && !requireNonEmptyString('path')) {
+    return { ok: false, name, args, error: 'Invalid arguments: read_file requires a non-empty "path" string.' };
+  }
+  if (name === 'write_file' && (!requireNonEmptyString('path') || typeof args.content !== 'string')) {
+    return { ok: false, name, args, error: 'Invalid arguments: write_file requires "path" and string "content".' };
+  }
+  if (name === 'edit_file') {
+    if (!requireNonEmptyString('path') || typeof args.old_text !== 'string' || !args.old_text.length || typeof args.new_text !== 'string') {
+      return { ok: false, name, args, error: 'Invalid arguments: edit_file requires "path", non-empty "old_text", and string "new_text".' };
+    }
+    if (args.old_text === args.new_text) {
+      return { ok: false, name, args, error: 'No-op edit rejected: old_text and new_text are identical.' };
+    }
+  }
+  if (name === 'apply_patch' && !requireNonEmptyString('patch')) {
+    return { ok: false, name, args, error: 'Invalid arguments: apply_patch requires a non-empty "patch" string.' };
+  }
+  if (name === 'apply_multi' && (!Array.isArray(args.edits) || args.edits.length === 0)) {
+    return { ok: false, name, args, error: 'Invalid arguments: apply_multi requires a non-empty "edits" array.' };
+  }
+  if (name === 'search_files' && !requireNonEmptyString('query')) {
+    return { ok: false, name, args, error: 'Invalid arguments: search_files requires a non-empty "query" string.' };
+  }
+  if (name === 'find_files' && !requireNonEmptyString('pattern')) {
+    return { ok: false, name, args, error: 'Invalid arguments: find_files requires a non-empty "pattern" string.' };
+  }
+  if (name === 'web_search' && !requireNonEmptyString('query')) {
+    return { ok: false, name, args, error: 'Invalid arguments: web_search requires a non-empty "query" string.' };
+  }
+  if (name === 'fetch_url' && !requireNonEmptyString('url')) {
+    return { ok: false, name, args, error: 'Invalid arguments: fetch_url requires a non-empty "url" string.' };
+  }
+  if (name === 'run_command' && !requireNonEmptyString('command')) {
+    return { ok: false, name, args, error: 'Invalid arguments: run_command requires a non-empty "command" string.' };
+  }
+  if ((name === 'load_skill' || name === 'unload_skill') && !requireNonEmptyString('name')) {
+    return { ok: false, name, args, error: `Invalid arguments: ${name} requires a non-empty "name" string.` };
+  }
+  return { ok: true, name, args };
 }
 
 function toolCallParts(call, index) {
@@ -277,6 +481,8 @@ function createStallGuard() {
   let identicalNudged = false;
   let oscillationDetections = 0;
   let oscillationNudged = false;
+  const failedCmdCounts = new Map();
+  const semanticNudged = new Set();
   return {
     observe(result) {
       if (!result || result.canceled) return null;
@@ -306,10 +512,39 @@ function createStallGuard() {
             text: 'This exact call failed 3 times. Change approach.',
           };
         }
+        if (result.name === 'run_command') {
+          const prevCount = (failedCmdCounts.get(sig) || 0) + 1;
+          failedCmdCounts.set(sig, prevCount);
+          if (prevCount >= 5 && failedRepeats < prevCount) {
+            return {
+              action: 'stop',
+              reason: 'repeated-failure-after-edits',
+              detail: `command failed ${prevCount} times with the same error across edit attempts (${previewOfText(sig, 140)})`,
+            };
+          }
+          if (prevCount >= 3 && failedRepeats < prevCount && !semanticNudged.has(sig)) {
+            semanticNudged.add(sig);
+            return {
+              action: 'nudge',
+              kind: 'semantic-loop',
+              sig,
+              text: 'This command failed 3 times with the same error even after intermediate edits. Re-read the full failing code and output, then try a fundamentally different fix.',
+            };
+          }
+        }
       } else {
         lastFailedSig = null;
         failedRepeats = 0;
         identicalNudged = false;
+        if (result.name === 'run_command') {
+          const cmdPrefix = sig.slice(0, sig.lastIndexOf('|') + 1);
+          for (const k of Array.from(failedCmdCounts.keys())) {
+            if (k.startsWith(cmdPrefix)) {
+              failedCmdCounts.delete(k);
+              semanticNudged.delete(k);
+            }
+          }
+        }
       }
       if (recent.length === 6
         && recent[0] !== recent[1]
@@ -457,6 +692,9 @@ module.exports = {
   READ_ONLY_TOOL_NAMES,
   classify,
   verificationKind,
+  extractChangedPathsFromToolArgs,
+  normalizeToolName,
+  normalizeToolInvocation,
   parseArguments,
   splitVerifyCommand,
   toolCallParts,
