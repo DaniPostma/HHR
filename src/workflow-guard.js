@@ -831,19 +831,27 @@ function buildPreEditGroundingHeader(guard, rawTarget) {
 
 function scanLinesForSanity(lines, issues, prefixChar) {
   let hasConflictBoundary = false;
+  let sawConflictStart = false;
+  let hasConflictDivider = false;
   for (let i = 0; i < lines.length; i += 1) {
     const ln = lines[i];
     if (prefixChar) {
       if (!ln.startsWith(prefixChar) || ln.startsWith('+++')) continue;
     }
     const body = prefixChar ? ln.slice(1) : ln;
-    if (/^(?:<{7}(?:\s|$)|>{7}(?:\s|$))/.test(body)) {
+    if (/^<{7}(?:\s|$)/.test(body)) {
       hasConflictBoundary = true;
+      sawConflictStart = true;
+    } else if (/^={7}(?:\s|$)/.test(body)) {
+      if (sawConflictStart) hasConflictDivider = true;
+    } else if (/^>{7}(?:\s|$)/.test(body)) {
+      hasConflictBoundary = true;
+      sawConflictStart = false;
     } else if (/TODO:\s*implement|FIXME:\s*stub/i.test(body)) {
       issues.push(`Leftover placeholder in diff: ${body.slice(0, 80).trim()}`);
     }
   }
-  if (hasConflictBoundary) {
+  if (hasConflictBoundary || hasConflictDivider) {
     issues.push('Git conflict marker found in diff');
   }
 }
@@ -957,12 +965,26 @@ function checkMultiHorizonReadiness(guard, normalizedCalls = []) {
   const targets = [];
   for (let i = 0; i < normalizedCalls.length; i += 1) {
     const p = normalizedCalls[i] && normalizedCalls[i].parts;
-    if (!p || (p.name !== 'edit_file' && p.name !== 'write_file' && p.name !== 'apply_patch')) continue;
+    if (!p || (p.name !== 'edit_file' && p.name !== 'write_file' && p.name !== 'apply_patch' && p.name !== 'apply_multi')) continue;
+    let parsed = null;
     try {
-      const a = JSON.parse(p.rawArguments || '{}');
-      const t = extractTargetFilePath(a, guard.cwd);
-      if (t) targets.push(t);
-    } catch (_) {}
+      parsed = JSON.parse(p.rawArguments || '{}');
+    } catch (_) {
+      try {
+        const loose = require('./jsonrepair').parseLoose(p.rawArguments || '{}');
+        if (loose && loose.ok && loose.value && typeof loose.value === 'object') parsed = loose.value;
+      } catch (__) {}
+    }
+    if (!parsed) continue;
+    if (p.name === 'apply_multi' && Array.isArray(parsed.edits)) {
+      for (let k = 0; k < parsed.edits.length; k += 1) {
+        const t = extractTargetFilePath(parsed.edits[k], guard.cwd);
+        if (t) targets.push(t);
+      }
+      continue;
+    }
+    const t = extractTargetFilePath(parsed, guard.cwd);
+    if (t) targets.push(t);
   }
   return { ok: true, targets };
 }
@@ -1013,7 +1035,14 @@ function sanitizeToolCallPairs(messages) {
     out.push(msg);
     for (let k = 0; k < expectedIds.length; k += 1) {
       const id = expectedIds[k];
-      out.push(matchedTools.get(id) || { role: 'tool', tool_call_id: id, content: '[tool execution failed or aborted]' });
+      const matched = matchedTools.get(id);
+      if (!matched) {
+        out.push({ role: 'tool', tool_call_id: id, content: '[tool execution failed or aborted]' });
+      } else if (matched.content == null || matched.content === '') {
+        out.push({ ...matched, content: '[ok]' });
+      } else {
+        out.push(matched);
+      }
     }
     for (let d = 0; d < displaced.length; d += 1) {
       out.push(displaced[d]);
