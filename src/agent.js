@@ -36,6 +36,9 @@ const {
   READ_ONLY_TOOL_NAMES,
   classify,
   verificationKind,
+  extractChangedPathsFromToolArgs,
+  normalizeToolName,
+  normalizeToolInvocation,
   parseArguments,
   toolCallParts,
   previewOfText,
@@ -115,6 +118,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
     : null;
   if (skillRuntime) global.__hhrSkillRuntime = skillRuntime;
   let diffSanityChecked = false;
+  let narrationNudged = false;
   const preGroundedPaths = new Set();
   const skillSlotMsgs = new WeakSet();
   const syncActiveSkillsSlot = (msgList) => {
@@ -184,6 +188,11 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
       : Array.isArray(toolsOverride)
         ? toolsOverride
         : allowSubagents ? [...baseToolDefinitions, SUBAGENT_TOOL] : baseToolDefinitions;
+    const availableToolNames = new Set(
+      (Array.isArray(toolDefinitions) ? toolDefinitions : [])
+        .map((tool) => tool && tool.function && tool.function.name)
+        .filter(Boolean),
+    );
     if (typeof gateway.askWithTools === 'function' && Array.isArray(toolDefinitions) && typeof onToolCall === 'function') {
       // R4 compactor: created per turn; null when compact.js is unavailable.
       const effectiveProvider = (typeof gateway.activeProviderId === 'function' ? gateway.activeProviderId(provider) : provider) || '';
@@ -402,6 +411,10 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               subagentBudget,
               allowSubagents,
               systemExtra,
+              persona,
+              thinkingLevel: effectiveThinkingLevel,
+              customSystemPrompt,
+              customSystemPromptName,
             });
             if (orchestrated) return orchestrated;
           }
@@ -429,7 +442,13 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               const summary = await compactor.summarize(messages, { signal });
               if (summary && summary.trim()) {
                 const systemMessage = messages.find((m) => m && m.role === 'system') || null;
-                const rebuilt = [
+                const rawTail = compactor.safeTail(messages, COMPACTION_TAIL_MESSAGES).filter((m) =>
+                  m !== systemMessage
+                  && !skillSlotMsgs.has(m)
+                  && !(m && m._hhrGuardNote)
+                  && !(m && m.role === 'system' && typeof m.content === 'string' && m.content.startsWith('CONTINUITY SUMMARY'))
+                );
+                let rebuilt = [
                   ...(systemMessage ? [systemMessage] : []),
                   {
                     role: 'system',
@@ -440,22 +459,58 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
                       summary.trim(),
                     ].join('\n'),
                   },
-                  ...compactor.safeTail(messages, COMPACTION_TAIL_MESSAGES),
+                  ...rawTail,
                 ];
-                messages.splice(0, messages.length);
-                for (const m of rebuilt) messages.push(m);
-                roundsSinceCompaction = 0;
+                if (compactor.check(rebuilt).level === 'summarize') {
+                  rebuilt = compactor.clearingPass(rebuilt, 2);
+                }
                 let to = from;
-                try { to = JSON.stringify(messages).length; } catch (_) {}
-                step({
-                  phase: 'compaction',
-                  level: 'summarize',
-                  from,
-                  to,
-                  saved: Math.max(0, from - to),
-                  round: round + 1,
-                  text: `Context compacted (${from} → ${to} chars); continuing from the continuity summary.`,
-                });
+                try { to = JSON.stringify(rebuilt).length; } catch (_) {}
+                if (to >= from) {
+                  const tighter = compactor.clearingPass(rebuilt, 1);
+                  try {
+                    const tighterLen = JSON.stringify(tighter).length;
+                    if (tighterLen < to) {
+                      rebuilt = tighter;
+                      to = tighterLen;
+                    }
+                  } catch (_) {}
+                }
+                roundsSinceCompaction = 0;
+                if (to < from) {
+                  messages.splice(0, messages.length);
+                  for (const m of rebuilt) messages.push(m);
+                  syncActiveSkillsSlot(messages);
+                  step({
+                    phase: 'compaction',
+                    level: 'summarize',
+                    from,
+                    to,
+                    saved: Math.max(0, from - to),
+                    round: round + 1,
+                    text: `Context compacted (${from} → ${to} chars); continuing from the continuity summary.`,
+                  });
+                } else {
+                  // anti-compaction-loop: if summarization did not shrink payload, try deterministic clearing only
+                  const clearedFallback = compactor.clearingPass(messages, 4);
+                  if (clearedFallback !== messages) {
+                    let clearedTo = from;
+                    try { clearedTo = JSON.stringify(clearedFallback).length; } catch (_) {}
+                    if (clearedTo < from) {
+                      messages.splice(0, messages.length);
+                      for (const m of clearedFallback) messages.push(m);
+                      step({
+                        phase: 'compaction',
+                        level: 'clear',
+                        from,
+                        to: clearedTo,
+                        saved: from - clearedTo,
+                        round: round + 1,
+                        text: `Cleared old tool results (${from} → ${clearedTo} chars); summary kept out because it did not shrink context.`,
+                      });
+                    }
+                  }
+                }
               }
             } else if (pressure.level === 'clear') {
               const from = pressure.bytes;
@@ -487,10 +542,10 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         const streamedWriteMeta = new Map();
         const res = await gateway.askWithTools({ messages, tools, model, provider,
           thinkingLevel: effectiveThinkingLevel,
-          toolChoice: forceFinalTextReply
+          toolChoice: (!tools.length || forceFinalTextReply)
             ? 'auto'
             : (readOnlyMode && !planInvestigationPerformed || needsLocalAction && !(mutationPerformed && verificationPerformed) ? 'required' : 'auto'),
-          onChunk: forceFinalTextReply || !(needsLocalAction && !(mutationPerformed && verificationPerformed)) ? chunk : () => {},
+          onChunk: (!tools.length || forceFinalTextReply || !(needsLocalAction && !(mutationPerformed && verificationPerformed))) ? chunk : () => {},
           onThinking,
           onToolDelta: (info) => {
             if (!info) return;
@@ -516,10 +571,12 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         }
         route = (res && res.route) || route;
         if (res && res.canceled) {
+          completeAgentWorkflow(workflowRun, step, true);
           step({ phase: 'canceled', text: 'Request canceled by user.' });
           return { answer: '', route, canceled: true };
         }
         if (res && res.error) {
+          completeAgentWorkflow(workflowRun, step, true);
           step({ phase: 'error', text: res.error });
           if (needsLocalAction && mutationPerformed) {
             const answer = verificationPerformed
@@ -535,7 +592,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         if (!calls.length) {
           if (mutationPerformed && !diffSanityChecked && !readOnlyMode && !subagentMode) {
             diffSanityChecked = true;
-            const sanity = workflowGuard.runDiffSanityCheck(process.cwd());
+            const sanity = workflowGuard.runDiffSanityCheck(process.cwd(), [...changedPaths]);
             if (sanity && !sanity.ok && sanity.issues.length) {
               workflowGuard.upsertGuardNoteInMessages(
                 messages,
@@ -546,8 +603,24 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
           }
           const answer = (res && res.text) || '';
           if (needsLocalAction && !mutationPerformed && !forceFinalTextReply && toolCallsUsed === 0) {
+            completeAgentWorkflow(workflowRun, step, true);
             step({ phase: 'error', text: 'This model returned an answer without using a local file or command tool, so no project change was made. Choose a tool-calling model and retry.' });
             return { answer: '', route };
+          }
+          if (needsLocalAction && !mutationPerformed && !forceFinalTextReply && toolCallsUsed > 0 && !narrationNudged && answer) {
+            const trimmedAns = answer.trim();
+            const looksLikeNarration = (/\b(?:let me|i(?:'ll| will) now|i am going to|next,? i(?:'ll| will)|now let(?:'s| me)|first,? i(?:'ll| will))\s+(?:read|inspect|edit|update|fix|write|patch|modify|implement|create|run|check|apply)\b/i.test(trimmedAns)
+              || (trimmedAns.length <= 280 && /:\s*$/.test(trimmedAns)))
+              && !/\b(?:no (?:change|edit|fix)s? (?:needed|required)|already fixed|nothing to (?:change|fix))\b/i.test(trimmedAns);
+            if (looksLikeNarration) {
+              narrationNudged = true;
+              messages.push({ role: 'assistant', content: answer });
+              workflowGuard.upsertGuardNoteInMessages(
+                messages,
+                'Action required: you narrated your next step instead of invoking a tool. Call the concrete tool (edit_file, write_file, apply_patch, apply_multi, or run_command) now, or state clearly why no changes are needed.',
+              );
+              continue;
+            }
           }
           if (needsLocalAction && mutationPerformed && !verificationPerformed) {
             const note = verificationAttempted
@@ -555,11 +628,13 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               : 'No suitable verification command was completed, so the change remains unverified.';
             const answerWithStatus = answer ? `${answer}\n\n${note}` : `The requested change was made. ${note}`;
             step({ phase: 'done', text: note });
+            completeAgentWorkflow(workflowRun, step, verificationAttempted);
             emitTurnSummary();
             step({ phase: 'workflow', stage: 'summarize' });
             return { answer: answerWithStatus, route, verified: false };
           }
           if (!answer) {
+            completeAgentWorkflow(workflowRun, step, true);
             step({ phase: 'error', text: (res && res.error) || 'No gateway returned a response. Check your model and provider settings.' });
             return { answer: '', route: null };
           }
@@ -585,7 +660,15 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
                 onThinking,
                 signal,
               });
-              if (rev && !rev.canceled && rev.text && rev.text.trim()) {
+              if (typeof onUsage === 'function') {
+                try { onUsage(rev && rev.usage || null); } catch (_) {}
+              }
+              if (rev && rev.canceled) {
+                completeAgentWorkflow(workflowRun, step, true);
+                step({ phase: 'canceled', text: 'Request canceled by user.' });
+                return { answer: '', route, canceled: true };
+              }
+              if (rev && rev.text && rev.text.trim()) {
                 finalAnswer = rev.text.trim();
                 step({ phase: 'horizon-critique', text: 'Hyper-Horizon critique verified response.' });
               }
@@ -596,11 +679,12 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
           completeAgentWorkflow(workflowRun, step, false);
           emitTurnSummary();
           step({ phase: 'workflow', stage: 'summarize' });
-          return { answer: finalAnswer, route };
+          return verificationPerformed ? { answer: finalAnswer, route, verified: true } : { answer: finalAnswer, route };
         }
 
         const normalizedCalls = calls.map((call, index) => {
           const parts = toolCallParts(call, index);
+          parts.name = normalizeToolName(parts.name, availableToolNames);
           return {
             call,
             parts,
@@ -618,65 +702,72 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         messages.push({ role: 'assistant', content: (res && res.text) || null, tool_calls: normalizedCalls.map(({ id, type, function: fn }) => ({ id, type, function: fn })) });
 
         const preparedReadResults = new Map();
-        // coalesce consecutive run_command calls in this round into ONE &&-chained execution
-        await workflowGuard.coalesceShellCallsInRound(
-          normalizedCalls,
-          preparedReadResults,
-          sessionGuard,
-          runToolCall,
-          parseArguments,
-          step,
-          {
-            onToolCall,
-            toolRunOptions: {
-              allowSubagents,
-              subagentBudget,
-              model,
-              provider,
-              signal,
-              onUsage,
-              parentQuestion: question,
-              readOnlyTools,
-              readOnlyMode,
-              skillRuntime,
-            },
-          },
-        );
         const postRoundMessages = [];
-        // pre-populate preparedReadResults from read cache or catch hallucinated paths before execution
-        for (let ci = 0; ci < normalizedCalls.length; ci += 1) {
-          if (preparedReadResults.has(ci)) continue;
-          const item = normalizedCalls[ci];
-          if (!item || !item.parts) continue;
-          let parsedArgs = {};
-          try { parsedArgs = parseArguments(item.parts.rawArguments); } catch (_) { parsedArgs = {}; }
-          const cached = workflowGuard.lookupCachedReadResult(sessionGuard, item.parts.name, parsedArgs);
+        const roundGuardNotes = [];
+        const toolRunOptions = {
+          allowSubagents,
+          subagentBudget,
+          model,
+          provider,
+          signal,
+          onUsage,
+          parentQuestion: question,
+          readOnlyTools,
+          readOnlyMode,
+          skillRuntime,
+          availableToolNames,
+        };
+        const resolvePreparedNonShell = (item, parsedArgs) => {
+          if (!item || !item.parts) return null;
+          const norm = normalizeToolInvocation(item.parts.name, parsedArgs, availableToolNames);
+          if (!norm.ok) return null;
+          const cached = workflowGuard.lookupCachedReadResult(sessionGuard, norm.name, norm.args);
           if (cached) {
-            preparedReadResults.set(ci, { ...cached, id: item.parts.id, cachedHit: true });
-            continue;
+            return { ...cached, id: item.parts.id, cachedHit: true };
           }
-          const grounded = workflowGuard.checkPathGrounding(sessionGuard, item.parts.name, parsedArgs);
+          const grounded = workflowGuard.checkPathGrounding(sessionGuard, norm.name, norm.args);
           if (!grounded.ok) {
-            preparedReadResults.set(ci, {
+            return {
               id: item.parts.id,
-              name: item.parts.name,
+              name: norm.name,
               ok: false,
+              result: grounded.reason,
               content: grounded.reason,
-              args: parsedArgs,
-            });
-          } else if (item.parts.name === 'edit_file') {
-            const tPath = workflowGuard.extractTargetFilePath(parsedArgs, sessionGuard.cwd);
-            if (tPath && !preGroundedPaths.has(tPath)) {
-              preGroundedPaths.add(tPath);
-              const hdr = workflowGuard.buildPreEditGroundingHeader(sessionGuard, tPath);
-              if (hdr) postRoundMessages.push({ role: 'system', content: hdr, _hhrGuardNote: true });
-            }
+              groundingBlocked: true,
+              target: workflowGuard.extractTargetFilePath(norm.args, sessionGuard.cwd) || process.cwd(),
+              args: norm.args,
+              startedAt: Date.now(),
+              durationMs: 0,
+            };
           }
-        }
+          return null;
+        };
         for (let index = 0; index < normalizedCalls.length; index += 1) {
-          const { parts, call } = normalizedCalls[index];
+          const item = normalizedCalls[index];
+          const { parts, call } = item;
           let content;
           let result = preparedReadResults.get(index);
+          if (!result && parts.name === 'run_command' && toolCallsUsed < maxToolCalls) {
+            await workflowGuard.coalesceShellCallsInRound(
+              normalizedCalls,
+              preparedReadResults,
+              sessionGuard,
+              runToolCall,
+              parseArguments,
+              step,
+              {
+                onToolCall,
+                toolRunOptions,
+                startIndex: index,
+                stopAtNonShell: true,
+                maxRemaining: maxToolCalls - toolCallsUsed,
+              },
+            );
+            result = preparedReadResults.get(index);
+            if (result && !result.coalescedInto && !result.cachedHit && !result.groundingBlocked) {
+              toolCallsUsed += 1;
+            }
+          }
           if (!result && READ_ONLY_TOOL_NAMES.has(parts.name) && toolCallsUsed < maxToolCalls) {
             // Consecutive read-only calls do not mutate project state or need
             // approval, so run a small bounded batch together. Stop at the
@@ -685,27 +776,47 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
             for (let next = index; next < normalizedCalls.length
               && batch.length < MAX_PARALLEL_READ_TOOLS
               && toolCallsUsed + batch.length < maxToolCalls; next += 1) {
-              if (!READ_ONLY_TOOL_NAMES.has(normalizedCalls[next].parts.name)) break;
-              batch.push({ index: next, item: normalizedCalls[next] });
+              const nextItem = normalizedCalls[next];
+              if (!READ_ONLY_TOOL_NAMES.has(nextItem.parts.name)) break;
+              if (preparedReadResults.has(next)) continue;
+              let nextArgs = {};
+              try { nextArgs = parseArguments(nextItem.parts.rawArguments); } catch (_) { nextArgs = {}; }
+              const prepared = resolvePreparedNonShell(nextItem, nextArgs);
+              if (prepared) {
+                preparedReadResults.set(next, prepared);
+                continue;
+              }
+              batch.push({ index: next, item: nextItem, args: nextArgs });
             }
-            toolCallsUsed += batch.length;
-            const results = await Promise.all(batch.map(({ index: callIndex, item }) =>
-              runToolCall(item.call, callIndex, onToolCall, step, item.parts, {
-                allowSubagents,
-                subagentBudget,
-                model,
-                provider,
-                signal,
-                onUsage,
-                parentQuestion: question,
-                readOnlyTools,
-                readOnlyMode,
-                skillRuntime,
-              })));
-            batch.forEach(({ index: callIndex }, batchIndex) => {
-              preparedReadResults.set(callIndex, results[batchIndex]);
-            });
+            if (batch.length) {
+              toolCallsUsed += batch.length;
+              const results = await Promise.all(batch.map(({ index: callIndex, item: batchItem }) =>
+                runToolCall(batchItem.call, callIndex, onToolCall, step, batchItem.parts, toolRunOptions)));
+              batch.forEach(({ index: callIndex, item: batchItem, args: batchArgs }, batchIndex) => {
+                const resItem = results[batchIndex];
+                preparedReadResults.set(callIndex, resItem);
+                if (resItem && resItem.ok && workflowGuard.CACHEABLE_READ_TOOLS.has(batchItem.parts.name)) {
+                  workflowGuard.storeCachedReadResult(sessionGuard, batchItem.parts.name, resItem.args || batchArgs, resItem);
+                }
+              });
+            }
             result = preparedReadResults.get(index);
+          }
+          if (!result) {
+            let parsedArgs = {};
+            try { parsedArgs = parseArguments(parts.rawArguments); } catch (_) { parsedArgs = {}; }
+            const prepared = resolvePreparedNonShell(item, parsedArgs);
+            if (prepared) {
+              preparedReadResults.set(index, prepared);
+              result = prepared;
+            } else if (parts.name === 'edit_file') {
+              const tPath = workflowGuard.extractTargetFilePath(parsedArgs, sessionGuard.cwd);
+              if (tPath && !preGroundedPaths.has(tPath)) {
+                preGroundedPaths.add(tPath);
+                const hdr = workflowGuard.buildPreEditGroundingHeader(sessionGuard, tPath);
+                if (hdr) roundGuardNotes.push(hdr);
+              }
+            }
           }
 
           if (!result && toolCallsUsed >= maxToolCalls) {
@@ -719,19 +830,10 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
             });
           } else {
             if (!result) {
-              result = await runToolCall(call, index, onToolCall, step, parts, {
-                allowSubagents,
-                subagentBudget,
-                model,
-                provider,
-                signal,
-                onUsage,
-                parentQuestion: question,
-                readOnlyTools,
-                readOnlyMode,
-                skillRuntime,
-              });
+              result = await runToolCall(call, index, onToolCall, step, parts, toolRunOptions);
               toolCallsUsed += 1;
+              preparedReadResults.set(index, result);
+              workflowGuard.invalidateReadCache(sessionGuard, parts.name);
             }
             if (result.skillEvent && result.skillEvent.ok) {
               if (result.skillEvent.action === 'unload') {
@@ -751,7 +853,8 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
                 text: `${result.skillEvent.action === 'load' ? 'Loaded' : 'Unloaded'} skill: ${result.skillEvent.name}`,
               });
             }
-            if (result.canceled) {
+            if (result.canceled || (signal && signal.aborted)) {
+              completeAgentWorkflow(workflowRun, step, true);
               step({ phase: 'canceled', text: 'Command canceled by user.' });
               return { answer: '', route, canceled: true };
             }
@@ -776,19 +879,12 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               }
               verificationPerformed = false;
               verificationAttempted = false;
-              const changedPath = result.args && (result.args.path || result.args.file);
-              if (changedPath) changedPaths.add(String(changedPath));
-              if (result.name === 'apply_patch') {
-                const patchPath = String(result.args && result.args.patch || '').match(/^\*\*\* (?:Update|Add) File: (.+)$/m);
-                if (patchPath) changedPaths.add(patchPath[1].trim());
-              }
-              if (result.name === 'apply_multi' && Array.isArray(result.args && result.args.edits)) {
-                for (const edit of result.args.edits) {
-                  if (edit && edit.path) changedPaths.add(String(edit.path));
-                }
+              for (const cp of extractChangedPathsFromToolArgs(result.name, result.args)) {
+                changedPaths.add(cp);
+                workflowGuard.recordVerifiedPath(sessionGuard, cp);
               }
             }
-            const checkKind = result.name === 'run_command' && mutationPerformed
+            const checkKind = result.name === 'run_command' && mutationPerformed && !result.coalescedInto
               ? verificationKind(result.args && result.args.command, [...changedPaths], question)
               : null;
             if (checkKind) {
@@ -810,9 +906,11 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               ? compactedRaw.slice(0, Math.min(MAX_TOOL_RESULT_CHARS, budget))
               : 'Tool result omitted because this turn reached its result context limit.';
             if (content.length < compactedRaw.length && budget > 0) content += '\n… tool result truncated for context limits.';
-            workflowGuard.dedupeStaleReadsInMessages(messages, sessionGuard, result.name, result.args);
+            if (!result.cachedHit && !result.groundingBlocked && !result.coalescedInto) {
+              workflowGuard.dedupeStaleReadsInMessages(messages, sessionGuard, result.name, result.args, parts.id);
+            }
             workflowGuard.pruneOldToolOutputsInPlace(messages, sessionGuard, 8);
-            if (result.name === 'run_command' && mutationPerformed && !checkKind) {
+            if (result.name === 'run_command' && mutationPerformed && !result.coalescedInto && !checkKind) {
               content += '\nThis command was not counted as verification. Run a relevant test, lint, typecheck, build, compile, validate, or diff check if the project provides one; otherwise report the change as unverified.';
             } else if (checkKind && !result.ok) {
               content += `\nVerification attempt (${checkKind}) failed; inspect the output, fix any issue, and retry if appropriate.`;
@@ -833,22 +931,26 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
                 diffLines: Array.isArray(result.diffLines) ? result.diffLines : undefined,
                 ok: result.ok,
                 status: result.ok ? 'success' : /^Denied:/i.test(result.result) ? 'denied' : 'failed',
-                verification: result.name === 'run_command' && mutationPerformed
+                verification: result.name === 'run_command' && mutationPerformed && !result.coalescedInto
                   ? { status: checkKind ? (result.ok ? 'passed' : 'failed') : 'not-counted', kind: checkKind }
                   : undefined,
               },
             });
           }
-          messages.push({ role: 'tool', tool_call_id: parts.id, content: String(content || '') });
+          const finalToolContent = String(content || '').trim()
+            ? String(content)
+            : (result && result.ok ? '(completed with empty output)' : '(tool failed with no error text)');
+          messages.push({ role: 'tool', tool_call_id: parts.id, content: finalToolContent });
 
           // Silk 1.5.0 (additive): per-step workflow progress, then one
           // replan attempt after a genuine tool failure. User denials,
           // cancels, plan-mode probes, and budget skips never replan.
-          if (workflowRun) {
+          if (workflowRun && (!result || !result.coalescedInto)) {
             if (result && result.ok) advanceWorkflowOnToolResult(workflowRun, result, step);
             else if (result) failWorkflowOnToolResult(workflowRun, result, step);
           }
-          if (result && !result.ok && !result.canceled && !/^Denied:/i.test(String(result.result || ''))
+          if (result && !result.ok && !result.canceled && !result.coalescedInto && !result.groundingBlocked
+            && !/^Denied:/i.test(String(result.result || ''))
             && needsLocalAction && !readOnlyMode && replansUsed < MAX_REPLAN_ATTEMPTS) {
             replansUsed += 1;
             step({ phase: 'workflow', stage: 'plan' });
@@ -886,13 +988,13 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
           // The trailing system note is pushed AFTER any replan message so it
           // is the freshest instruction the model reasons from next round.
           // Purely additive; bounded to the last 8 lessons.
-          const enoentHint = result && !result.ok
+          const enoentHint = result && !result.ok && !result.coalescedInto
             ? workflowGuard.detectEnoentOrPermissionRecovery(result.name, result.args, result.result)
             : null;
           if (enoentHint) {
-            postRoundMessages.push({ role: 'system', content: enoentHint, _hhrGuardNote: true });
+            roundGuardNotes.push(enoentHint);
           }
-          const lesson = lessonFromToolResult(result);
+          const lesson = result && !result.coalescedInto ? lessonFromToolResult(result) : null;
           if (lesson) {
             lessons.push(lesson);
             if (lessons.length > 8) lessons.splice(0, lessons.length - 8);
@@ -910,7 +1012,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
           // are additive system notes naming the repeated call; a stop
           // verdict aborts the turn with an honest partial report (handled
           // after the round loop below — never via a round/call counter).
-          if (result && !result.canceled) {
+          if (result && !result.canceled && !result.coalescedInto) {
             // hard circuit breaker: halt turn tooling on 2+ identical consecutive calls or tool stopTurn
             const callSig = `${result.name || ''}:${JSON.stringify(result.args || {})}`;
             if (callSig === lastToolCallSig) consecutiveIdenticalCalls += 1;
@@ -958,8 +1060,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         }
         // flush deferred replan/lesson/guard notes ONLY after all role:'tool' messages are emitted
         for (const pm of postRoundMessages) {
-          if (pm && pm._hhrGuardNote) workflowGuard.upsertGuardNoteInMessages(messages, pm.content);
-          else messages.push(pm);
+          messages.push(pm);
         }
 
         // 1.6.0 R6: advisory soft-budget telemetry at the 50%/80% crossings.
@@ -975,40 +1076,45 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         const roundShellCount = normalizedCalls.filter((c) => c && c.parts && c.parts.name === 'run_command').length;
         const roundFileEdit = normalizedCalls.some((c) => c && c.parts && ['write_file', 'edit_file', 'apply_patch', 'apply_multi'].includes(c.parts.name));
         if (roundShellCount > 1) {
-          workflowGuard.upsertGuardNoteInMessages(messages, 'Workflow guard: you issued multiple run_command calls in one round. Combine related shell steps into a single run_command using &&.');
+          roundGuardNotes.push('Workflow guard: you issued multiple run_command calls in one round. Combine related shell steps into a single run_command using &&.');
         }
         if (roundShellCount > 0 && !roundFileEdit) {
           consecutiveShellRounds += 1;
           if (consecutiveShellRounds >= 2) {
-            workflowGuard.upsertGuardNoteInMessages(messages, 'Workflow guard: avoid consecutive run_command rounds without edits. Chain shell checks with && and use read_file / search_files / find_files to inspect files.');
+            roundGuardNotes.push('Workflow guard: avoid consecutive run_command rounds without edits. Chain shell checks with && and use read_file / search_files / find_files to inspect files.');
           }
         } else if (roundFileEdit || roundShellCount === 0) {
           consecutiveShellRounds = 0;
         }
-        // update read-cache & explore-round efficiency tracking
-        for (let ri = 0; ri < normalizedCalls.length; ri += 1) {
-          const item = normalizedCalls[ri];
-          if (!item || !item.parts) continue;
-          workflowGuard.invalidateReadCache(sessionGuard, item.parts.name);
-          const resObj = preparedReadResults.get(ri);
-          if (resObj && resObj.ok && !resObj.cachedHit && workflowGuard.CACHEABLE_READ_TOOLS.has(item.parts.name)) {
-            let pArgs = {};
-            try { pArgs = parseArguments(item.parts.rawArguments); } catch (_) { pArgs = {}; }
-            workflowGuard.storeCachedReadResult(sessionGuard, item.parts.name, pArgs, resObj);
+        if (!subagentMode && !readOnlyMode) {
+          if (!roundFileEdit && normalizedCalls.length > 0) {
+            sessionGuard.consecutiveExploreRounds += 1;
+          } else if (roundFileEdit) {
+            sessionGuard.consecutiveExploreRounds = 0;
           }
-        }
-        if (!roundFileEdit && normalizedCalls.length > 0) {
-          sessionGuard.consecutiveExploreRounds += 1;
-        } else if (roundFileEdit) {
-          sessionGuard.consecutiveExploreRounds = 0;
         }
         const evictedSkills = workflowGuard.trackSkillUsageRound(skillRuntime, messages, sessionGuard, normalizedCalls);
         if (evictedSkills.length) {
           syncActiveSkillsSlot(messages);
+          const activeList = skillRuntime && typeof skillRuntime.activeList === 'function' ? skillRuntime.activeList() : [];
+          for (const ev of evictedSkills) {
+            step({
+              phase: 'skill',
+              action: 'unload',
+              name: ev.name,
+              reason: 'idle-eviction',
+              tokensFreed: ev.tokensFreed || 0,
+              activeSkills: activeList,
+              text: `Unloaded idle skill: ${ev.name}`,
+            });
+          }
         }
         const effNudge = workflowGuard.buildEfficiencyNudge(sessionGuard, round);
         if (effNudge) {
-          workflowGuard.upsertGuardNoteInMessages(messages, effNudge);
+          roundGuardNotes.push(effNudge);
+        }
+        if (roundGuardNotes.length) {
+          workflowGuard.upsertGuardNoteInMessages(messages, roundGuardNotes.join('\n'));
         }
 
         if (stallStop) break;
@@ -1029,6 +1135,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               ? 'Verification was attempted but did not pass, so the changes remain unverified.'
               : 'No verification ran, so any changes made remain unverified.',
         ].join(' ');
+        completeAgentWorkflow(workflowRun, step, true);
         emitTurnSummary();
         step({ phase: 'workflow', stage: 'summarize' });
         return {
@@ -1041,6 +1148,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
 
       // One final pass without tools prevents a model from looping forever.
       if (needsLocalAction && !mutationPerformed) {
+        completeAgentWorkflow(workflowRun, step, true);
         step({ phase: 'error', text: 'Tool-call limit reached before a project change was made. Re-run with a higher HHR_MAX_TOOL_CALLS (0 = unlimited), or narrow the task.' });
         return { answer: '', route };
       }
@@ -1048,6 +1156,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         const answer = verificationAttempted
           ? 'The requested change was made, but no verification command completed successfully before the tool-call limit. The change remains unverified.'
           : 'The requested change was made, but no verification command was available before the tool-call limit. The change remains unverified.';
+        completeAgentWorkflow(workflowRun, step, verificationAttempted);
         step({ phase: 'done', text: answer });
         emitTurnSummary();
         step({ phase: 'workflow', stage: 'summarize' });
@@ -1059,12 +1168,14 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
         try { onUsage(final && final.usage || null); } catch (_) {}
       }
       if (final && final.canceled) {
+        completeAgentWorkflow(workflowRun, step, true);
         step({ phase: 'canceled', text: 'Request canceled by user.' });
         return { answer: '', route, canceled: true };
       }
       const answer = (final && final.text) || '';
       if (answer) {
         step({ phase: 'done', text: `answered via ${final.route || 'kilocode'}` });
+        completeAgentWorkflow(workflowRun, step, false);
         emitTurnSummary();
         step({ phase: 'workflow', stage: 'summarize' });
         return { answer, route: final.route || route, verified: verificationPerformed };
@@ -1074,10 +1185,12 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
           ? 'The requested change was made and its verification command succeeded, but HHR could not generate a final summary.'
           : 'The requested change was made, but it remains unverified.';
         step({ phase: 'done', text: fallback });
+        completeAgentWorkflow(workflowRun, step, !verificationPerformed);
         emitTurnSummary();
         step({ phase: 'workflow', stage: 'summarize' });
         return { answer: fallback, route, verified: verificationPerformed };
       }
+      completeAgentWorkflow(workflowRun, step, true);
       step({ phase: 'error', text: 'Tool-call limit reached without a final response. Re-run with a higher HHR_MAX_TOOL_CALLS (0 = unlimited), or narrow the task.' });
       return { answer: '', route };
     }
@@ -1107,6 +1220,37 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
   }
 }
 
+
+function applyGroundingAudit({ answer, verificationPerformed, verificationPassed, changedPaths, onStep }) {
+  let finalAnswer = String(answer || '');
+  if (!finalAnswer.trim() || !groundingModule || typeof groundingModule.auditResponseClaims !== 'function'
+    || process.env.HHR_STRICT_GROUNDING === '0') {
+    return finalAnswer;
+  }
+  try {
+    let groundingLevel = 'standard';
+    try {
+      const s = require('./settings').readSettings();
+      if (s && typeof s.grounding === 'string') groundingLevel = s.grounding;
+    } catch (_) {}
+    if (groundingLevel === 'off') return finalAnswer;
+    const audit = groundingModule.auditResponseClaims({
+      answer: finalAnswer,
+      cwd: process.cwd(),
+      verificationPerformed,
+      verificationPassed,
+      changedPaths,
+    });
+    if (audit && !audit.ok && Array.isArray(audit.issues) && audit.issues.length) {
+      try {
+        if (typeof onStep === 'function') onStep({ phase: 'grounding', issues: audit.issues });
+      } catch {}
+      const warning = `[Grounding check] ${audit.issues.join(' ')}`;
+      finalAnswer = `${finalAnswer}\n\n${warning}`.trim();
+    }
+  } catch (_) {}
+  return finalAnswer;
+}
 
 // ---- Atlas wrapper (1.5.3 "Foundry"): evidence-gated execution -------------
 // Exported runTurn wraps the core loop: when the Atlas modules are present and
@@ -1155,6 +1299,8 @@ async function runTurn(options) {
   const evidence = atlas.evidence.createEvidence(options.question);
   const changed = [];
   const planSteps = [];
+  let nonMutatingVerifyPerformed = false;
+  let nonMutatingVerifyPassed = false;
   const innerOptions = { ...options };
   innerOptions.onStep = (event) => {
     try {
@@ -1163,25 +1309,24 @@ async function runTurn(options) {
           if (s && typeof s === 'object') planSteps.push({ id: String(s.id || planSteps.length + 1), title: String(s.title || s.id || 'step'), status: 'pending' });
         }
       }
-      if (event && event.phase === 'tool' && event.tool) {
+      if (event && event.phase === 'tool-result' && event.tool && event.tool.ok !== false) {
         const t = event.tool;
-        if (['write_file', 'edit_file', 'apply_patch', 'apply_multi'].includes(t.name)
-            && (t.action === 'start' || t.action === 'done')) {
-          const addPath = (file) => {
-            const p = String(file || '').trim();
-            if (p && !changed.includes(p)) changed.push(p);
-          };
-          addPath(t.args && (t.args.path || t.args.file));
-          // apply_patch carries its target in the patch text, apply_multi in
-          // its edits array — mirror runTurnCore's changedPaths extraction so
-          // the evidence gate below sees every mutated file.
-          if (t.name === 'apply_patch' && t.args && typeof t.args.patch === 'string') {
-            const patchPath = t.args.patch.match(/^\*\*\* (?:Update|Add) File: (.+)$/m);
-            if (patchPath) addPath(patchPath[1].trim());
+        if (['write_file', 'edit_file', 'apply_patch', 'apply_multi'].includes(t.name)) {
+          for (const p of extractChangedPathsFromToolArgs(t.name, t.args)) {
+            if (!changed.includes(p)) changed.push(p);
           }
-          if (t.name === 'apply_multi' && Array.isArray(t.args && t.args.edits)) {
-            for (const edit of t.args.edits) addPath(edit && edit.path);
+        } else if (t.name === 'run_command' && !t.coalescedInto) {
+          const kind = verificationKind(t.args && t.args.command, changed, options.question);
+          if (kind) {
+            nonMutatingVerifyPerformed = true;
+            nonMutatingVerifyPassed = true;
           }
+        }
+      } else if (event && event.phase === 'tool-denied' && event.tool && event.tool.name === 'run_command') {
+        const kind = verificationKind(event.tool.args && event.tool.args.command, changed, options.question);
+        if (kind) {
+          nonMutatingVerifyPerformed = true;
+          nonMutatingVerifyPassed = false;
         }
       }
     } catch {}
@@ -1208,7 +1353,7 @@ async function runTurn(options) {
   } catch {}
 
   const started = Date.now();
-  const result = await runTurnCore({ ...innerOptions, systemExtra });
+  let result = await runTurnCore({ ...innerOptions, systemExtra });
 
   // Router measurement (advisory).
   try {
@@ -1231,6 +1376,16 @@ async function runTurn(options) {
           refs: [] });
       }
     } catch {}
+    if (!result.canceled && result.answer) {
+      const audited = applyGroundingAudit({
+        answer: result.answer,
+        verificationPerformed: nonMutatingVerifyPerformed,
+        verificationPassed: nonMutatingVerifyPerformed ? nonMutatingVerifyPassed : null,
+        changedPaths: [],
+        onStep: options.onStep,
+      });
+      if (audited !== result.answer) result = { ...result, answer: audited };
+    }
     return result;
   }
 
@@ -1247,6 +1402,7 @@ async function runTurn(options) {
   let repairEscalations = 0;
   let repairBlocked = false;
   let repairCategory = null;
+  let latestRepairAnswer = '';
   // R2 (1.6.0): diagnosis-driven recovery ladder. A failed verification is
   // diagnosed and escalated rung by rung — typed retry -> targeted repair
   // (repair.planRepair: same files, same verify command) -> alternative
@@ -1280,10 +1436,14 @@ async function runTurn(options) {
         { role: 'assistant', content: result.answer || 'Changes were made.' },
         { role: 'user', content: `${spec.instructions}\n\nFailing verification output:\n${failureDetail()}` },
       ];
-      await runTurnCore({ ...innerOptions,
+      const repairTurn = await runTurnCore({ ...innerOptions,
         workflowPlan: null,
         question: `Repair rung ${spec.rung}/${MAX_LADDER_RUNGS} (${spec.strategy}): fix the failing verification.`,
         history: repairHistory, systemExtra });
+      if (repairTurn && !repairTurn.canceled && typeof repairTurn.answer === 'string' && repairTurn.answer.trim()) {
+        latestRepairAnswer = repairTurn.answer.trim();
+      }
+      return repairTurn;
     };
     const verifyNow = async () => {
       try {
@@ -1304,6 +1464,9 @@ async function runTurn(options) {
       initialVerification: verification,
       escalationsUsed: repairEscalations,
     });
+    if (outcome && outcome.canceled) {
+      return { answer: '', route: result.route, canceled: true };
+    }
     repairEscalations += 1;
     verification = outcome.verification;
     repairRounds = outcome.rounds;
@@ -1358,7 +1521,7 @@ async function runTurn(options) {
       const changedNote = `changed: ${changed.slice(0, 6).join(', ')}${changed.length > 6 ? `, +${changed.length - 6} more` : ''}`;
       if (allPassed) {
         mem.remember({ kind: 'solution',
-          text: `Solved: ${previewOfText(options.question, 160)} — ${previewOfText(result.answer, 240)} (${changedNote})`,
+          text: `Solved: ${previewOfText(options.question, 160)} — ${previewOfText(latestRepairAnswer || result.answer, 240)} (${changedNote})`,
           refs: [...changed] });
       } else {
         const failedChecks = (verification || []).filter((r) => r && r.passed === false);
@@ -1378,35 +1541,19 @@ async function runTurn(options) {
   } catch {}
   // Horizon 2.0 post-response claim audit: catch phantom test-pass claims and
   // nonexistent file references before presenting the final answer.
-  let finalAnswer = result.answer || '';
-  if (groundingModule && typeof groundingModule.auditResponseClaims === 'function' && process.env.HHR_STRICT_GROUNDING !== '0') {
-    try {
-      let groundingLevel = 'standard';
-      try {
-        const s = require('./settings').readSettings();
-        if (s && typeof s.grounding === 'string') groundingLevel = s.grounding;
-      } catch (_) {}
-      if (groundingLevel !== 'off') {
-        const checksRan = Array.isArray(verification) && verification.length > 0;
-        const audit = groundingModule.auditResponseClaims({
-          answer: finalAnswer,
-          cwd: process.cwd(),
-          verificationPerformed: checksRan,
-          verificationPassed: checksRan && allPassed,
-          changedPaths: changed,
-        });
-        if (audit && !audit.ok && Array.isArray(audit.issues) && audit.issues.length) {
-          try {
-            if (typeof options.onStep === 'function') {
-              options.onStep({ phase: 'grounding', issues: audit.issues });
-            }
-          } catch {}
-          const warning = `[Grounding check] ${audit.issues.join(' ')}`;
-          finalAnswer = `${finalAnswer}\n\n${warning}`.trim();
-        }
-      }
-    } catch (_) {}
-  }
+  const baseAnswer = repairRounds > 0 && !repairBlocked && latestRepairAnswer
+    ? (result.answer && result.answer.trim() && result.answer.trim() !== latestRepairAnswer
+      ? `${result.answer.trim()}\n\n${latestRepairAnswer}`
+      : latestRepairAnswer)
+    : (result.answer || '');
+  const checksRan = Array.isArray(verification) && verification.length > 0;
+  const finalAnswer = applyGroundingAudit({
+    answer: baseAnswer,
+    verificationPerformed: checksRan,
+    verificationPassed: checksRan && allPassed,
+    changedPaths: changed,
+    onStep: options.onStep,
+  });
 
   if (!allPassed) {
     const failedAfterLadder = verification && verification.some((r) => r && r.passed === false);
