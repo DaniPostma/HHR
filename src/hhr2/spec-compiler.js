@@ -5,6 +5,7 @@ const path = require('node:path');
 const { validateWorkflowGraph, computeExecutionWaves, composeWorkflows } = require('../workflows/scheduler');
 const { buildWorkflowPlanFromPreset, findPreset, suggestPresetForGoal } = require('../workflows/presets');
 const { heuristicPlan } = require('../agent-planner');
+const { expandSubflows } = require('./subflows');
 
 const VALID_KINDS = new Set(['research', 'build', 'review', 'verify', 'repair']);
 
@@ -70,6 +71,9 @@ function normalizeNode(raw, index, total, pauseSet) {
     weight: Math.max(1, Math.min(20, Number(src.weight || src.estimatedRounds) || (kind === 'build' ? 3 : kind === 'verify' ? 2 : 1))),
     retries: Math.max(0, Math.min(3, Math.floor(Number(src.retries) || (kind === 'verify' ? 1 : 0)))),
     checkpointBefore: Boolean(src.checkpointBefore || src.breakpoint || (pauseSet && pauseSet.has(id))),
+    skipIfNoChanges: Boolean(src.skipIfNoChanges),
+    when: typeof src.when === 'function' ? src.when : null,
+    modelTier: String(src.modelTier || ((kind === 'research' || kind === 'review') ? 'weak' : 'strong')),
   };
 }
 
@@ -247,8 +251,8 @@ async function compileWorkflowSpec(options = {}) {
     draft = buildStepsFromHeuristicOrPreset(goal, options.preset);
   }
 
-  const rawList = Array.isArray(draft.steps) ? draft.steps : [];
-  const steps = rawList.map((s, idx) => normalizeNode(s, idx, rawList.length, pauseSet));
+  const expandedList = expandSubflows(Array.isArray(draft.steps) ? draft.steps : []);
+  const steps = expandedList.map((s, idx) => normalizeNode(s, idx, expandedList.length, pauseSet));
 
   // Ensure every node carries goal context when instructions match bare title
   const normalizedGoal = goal || draft.title || 'Inspect workspace cleanly and verify results';
