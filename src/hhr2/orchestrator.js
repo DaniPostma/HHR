@@ -5,6 +5,22 @@ const { createTaskGraph } = require('../taskgraph');
 const { runTurn } = require('../agent');
 const { compileWorkflowSpec } = require('./spec-compiler');
 const { createCheckpointStore, loadRun } = require('./checkpoint-store');
+const { shouldSkipNode } = require('./subflows');
+
+function resolveModelForNode(meta, options = {}) {
+  const tier = String((meta && meta.modelTier) || 'strong');
+  if (tier === 'weak' && options.weakModel) return String(options.weakModel);
+  return options.model || undefined;
+}
+
+function estimateCostUsd(tokens, explicitCost) {
+  if (Number.isFinite(Number(explicitCost)) && Number(explicitCost) >= 0) {
+    return Number(explicitCost);
+  }
+  const t = Math.max(0, Number(tokens) || 0);
+  // Conservative blended fallback estimate ($1.50 / 1M tokens) when provider omits USD cost
+  return Number(((t / 1000000) * 1.5).toFixed(6));
+}
 
 function clampConcurrency(value) {
   const n = Math.floor(Number(value) || 2);
@@ -167,9 +183,10 @@ async function runDefaultNodeTurn({ node, meta, prompt, options, emit, signal })
     }
   };
 
+  const selectedModel = resolveModelForNode(meta, options);
   const result = await runTurn(prompt, [], onStep, {
     cwd: options.cwd,
-    model: options.model || undefined,
+    model: selectedModel,
     provider: options.provider || undefined,
     thinkingLevel: options.thinkingLevel || 'normal',
     mode: (meta && meta.mode) || 'build',
@@ -233,6 +250,8 @@ function createHhr2Orchestrator(options = {}) {
     concurrency,
     status: String(options.status || 'created'),
     pausedAtNode: options.pausedAtNode || null,
+    suspendedPayload: options.suspendedPayload !== undefined ? options.suspendedPayload : null,
+    budgetExceeded: false,
     createdAt: Number(options.createdAt || Date.now()),
     updatedAt: Number(options.updatedAt || Date.now()),
     steps: spec.steps || [],
@@ -242,6 +261,7 @@ function createHhr2Orchestrator(options = {}) {
     metrics: {
       rounds: 0,
       tokens: 0,
+      costUsd: 0,
       toolCalls: 0,
       repairedCount: 0,
       elapsedMs: 0,
@@ -251,6 +271,10 @@ function createHhr2Orchestrator(options = {}) {
   };
 
   const approvedGates = new Set(Array.isArray(options.approvedGates) ? options.approvedGates : []);
+  const resumeDataByNode = { ...(options.resumeDataByNode || {}) };
+  if (options.resumeData !== undefined && options.resumeTargetNode) {
+    resumeDataByNode[options.resumeTargetNode] = options.resumeData;
+  }
   const eventHistory = Array.isArray(options.initialEvents) ? options.initialEvents.slice(-250) : [];
   let pauseRequested = false;
   let cancelRequested = false;
@@ -302,14 +326,22 @@ function createHhr2Orchestrator(options = {}) {
     emit({ type: 'run:pause_requested', reason });
   }
 
-  function approveGate(nodeId) {
+  function approveGate(nodeId, resumeInput) {
     const id = String(nodeId || state.pausedAtNode || '').trim();
     if (!id) return false;
     approvedGates.add(id);
-    if (state.pausedAtNode === id) state.pausedAtNode = null;
+    if (resumeInput !== undefined) resumeDataByNode[id] = resumeInput;
+    if (state.pausedAtNode === id) {
+      state.pausedAtNode = null;
+      state.suspendedPayload = null;
+    }
     emit({ type: 'gate:approved', nodeId: id });
     syncSnapshot();
     return true;
+  }
+
+  function resumeWithInput(nodeId, data) {
+    return approveGate(nodeId, data);
   }
 
   function cancel() {
@@ -345,12 +377,23 @@ function createHhr2Orchestrator(options = {}) {
       parentError: parentErr,
     });
 
+    const skipReason = shouldSkipNode(meta, state.blackboard);
+    if (skipReason) {
+      const skippedArtifact = { summary: skipReason, answer: '', skipped: true, changedFiles: [], durationMs: 0 };
+      state.blackboard[task.id] = skippedArtifact;
+      graph.mark(task.id, { status: 'done', evidence: skippedArtifact });
+      emit({ type: 'node:skipped', nodeId: task.id, reason: skipReason });
+      syncSnapshot();
+      return { ok: true, skipped: true };
+    }
+
     graph.mark(task.id, { status: 'running' });
     emit({
       type: 'node:start',
       nodeId: task.id,
       title: task.title,
       role: meta.role || task.kind,
+      model: resolveModelForNode(meta, options) || 'default',
       wave: meta.wave != null ? meta.wave : 0,
     });
     syncSnapshot();
@@ -359,12 +402,18 @@ function createHhr2Orchestrator(options = {}) {
     try {
       let out;
       if (typeof options.nodeExecutor === 'function') {
+        const nodeResumeData = Object.prototype.hasOwnProperty.call(resumeDataByNode, task.id)
+          ? resumeDataByNode[task.id]
+          : undefined;
         out = await options.nodeExecutor({
           node: task,
           meta,
+          model: resolveModelForNode(meta, options),
           prompt,
           spec,
           blackboard: { ...state.blackboard },
+          resumeData: nodeResumeData,
+          suspend: (payload) => ({ __hhr2Suspend: true, payload }),
           cwd,
           signal: activeAbort.signal,
           emit: (subEv) => emit({ nodeId: task.id, ...subEv }),
@@ -393,6 +442,18 @@ function createHhr2Orchestrator(options = {}) {
         return { canceled: true };
       }
 
+      if (out && (out.__hhr2Suspend || out.suspend !== undefined)) {
+        const payload = out.__hhr2Suspend ? out.payload : out.suspend;
+        graph.mark(task.id, { status: 'pending', error: null });
+        state.status = 'paused';
+        state.pausedAtNode = task.id;
+        state.suspendedPayload = payload !== undefined ? payload : null;
+        pauseRequested = true;
+        emit({ type: 'node:suspended', nodeId: task.id, payload: state.suspendedPayload });
+        syncSnapshot();
+        return { suspended: true, payload: state.suspendedPayload };
+      }
+
       if (!out || out.ok === false) {
         const msg = (out && out.error) || 'Node returned failure';
         throw new Error(msg);
@@ -409,8 +470,10 @@ function createHhr2Orchestrator(options = {}) {
         durationMs,
       };
       state.blackboard[task.id] = artifact;
+      const nodeTokens = Number(out.tokens) || 0;
       state.metrics.rounds += Number(out.rounds) || 1;
-      state.metrics.tokens += Number(out.tokens) || 0;
+      state.metrics.tokens += nodeTokens;
+      state.metrics.costUsd = Number((state.metrics.costUsd + estimateCostUsd(nodeTokens, out.costUsd)).toFixed(6));
       const mergedFiles = new Set([...(state.metrics.changedFiles || []), ...changedFiles]);
       state.metrics.changedFiles = [...mergedFiles];
 
@@ -464,11 +527,14 @@ function createHhr2Orchestrator(options = {}) {
     if (state.pausedAtNode) {
       approvedGates.add(state.pausedAtNode);
       state.pausedAtNode = null;
+      state.suspendedPayload = null;
     }
 
+    const maxBudgetUsd = Number(options.maxBudgetUsd) || 0;
     activeAbort = new AbortController();
     const runStart = Date.now();
     state.status = 'running';
+    state.budgetExceeded = false;
     emit({ type: state.metrics.rounds > 0 ? 'run:resume' : 'run:start', title: state.title, goal: state.goal, concurrency });
     syncSnapshot();
 
@@ -482,6 +548,12 @@ function createHhr2Orchestrator(options = {}) {
           if (pauseRequested) {
             state.status = 'paused';
             emit({ type: 'run:paused' });
+            break;
+          }
+          if (maxBudgetUsd > 0 && state.metrics.costUsd >= maxBudgetUsd) {
+            state.status = 'paused';
+            state.budgetExceeded = true;
+            emit({ type: 'budget:exceeded', costUsd: state.metrics.costUsd, maxBudgetUsd });
             break;
           }
 
@@ -521,6 +593,8 @@ function createHhr2Orchestrator(options = {}) {
         ok: finalSnapshot.status === 'completed',
         paused: finalSnapshot.status === 'paused',
         pausedAtNode: finalSnapshot.pausedAtNode,
+        suspendedPayload: finalSnapshot.suspendedPayload || null,
+        budgetExceeded: Boolean(finalSnapshot.budgetExceeded),
         canceled: finalSnapshot.status === 'canceled',
         status: finalSnapshot.status,
         runId: finalSnapshot.id,
@@ -539,6 +613,7 @@ function createHhr2Orchestrator(options = {}) {
     run,
     pause,
     approveGate,
+    resumeWithInput,
     cancel,
     retryFailed,
     subscribe,
@@ -574,7 +649,9 @@ async function resumeHhr2Run(runId, options = {}) {
     blackboard: saved.blackboard,
     metrics: saved.metrics,
     approvedGates: nextApproved,
+    resumeTargetNode: saved.pausedAtNode || null,
     pausedAtNode: options.approvePaused === false ? saved.pausedAtNode : null,
+    suspendedPayload: options.approvePaused === false ? saved.suspendedPayload : null,
     status: saved.status,
     createdAt: saved.createdAt,
     initialEvents: loaded.events,
