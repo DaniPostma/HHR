@@ -589,6 +589,21 @@ async function runAgentUnitTests() {
       onToolCall: async () => true,
     });
     assert.strictEqual(graphOutcome.verified, false, 'Graph with unrepaired failed tasks must not report verified: true');
+
+    // Test 8S: sanitizeToolCallPairs replaces empty matched tool contents with non-empty stub,
+    // and checkMultiHorizonReadiness inspects apply_multi targets cleanly.
+    const strictPairMsgs = [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'edit_file', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'tc1', content: '' },
+    ];
+    workflowGuard.sanitizeToolCallPairs(strictPairMsgs);
+    assert.strictEqual(strictPairMsgs[2].content, '[ok]', 'Empty tool content must be normalized for strict chat templates');
+
+    const horizonCheck = workflowGuard.checkMultiHorizonReadiness({ cwd: workDir }, [
+      { parts: { name: 'apply_multi', rawArguments: JSON.stringify({ edits: [{ path: 'alpha.js' }, { path: 'beta.js' }] }) } },
+    ]);
+    assert.strictEqual(horizonCheck.targets.length, 2, 'checkMultiHorizonReadiness must extract all apply_multi targets');
   } finally {
     process.chdir(origCwd);
     delete global.__hhrSessionGuard;
