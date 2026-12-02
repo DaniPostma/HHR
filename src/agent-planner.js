@@ -47,7 +47,7 @@ const SKIP_LIST_DIRS = new Set([
 
 // Real tool names exported by tools.js (kept in sync for toolHint values).
 const KNOWN_TOOLS = new Set([
-  'read_file', 'write_file', 'edit_file', 'apply_patch',
+  'read_file', 'write_file', 'edit_file', 'apply_patch', 'apply_multi',
   'list_files', 'search_files', 'find_files', 'run_command',
 ]);
 
@@ -60,7 +60,7 @@ const PLANNER_SYSTEM_PROMPT = [
   '- Exactly 3 to 8 steps, in execution order.',
   '- Titles are short imperative clauses (max 80 characters), no numbering.',
   '- Reference actual files from the workspace listing when they matter.',
-  '- toolHint must be one of: read_file, search_files, find_files, list_files, write_file, edit_file, apply_patch, run_command, or "" when unsure.',
+  '- toolHint must be one of: read_file, search_files, find_files, list_files, write_file, edit_file, apply_patch, apply_multi, run_command, or "" when unsure.',
   '- constraints is optional: include {"verify": "command"} only on steps that should be verified by running a command right after them.',
   '- ids are s1, s2, ... s8 in order. No extra fields, no comments, no trailing text.',
 ].join('\n');
@@ -343,7 +343,7 @@ function heuristicPlan(question) {
   for (const lead of playbook.lead) push(lead);
   const sentences = splitSentences(q);
   for (const sentence of sentences) {
-    if (steps.length >= MAX_STEPS - 1) break; // keep room for act + verify
+    if (steps.length >= MAX_STEPS - 2) break; // keep room for act + verify
     push({ title: sentence, toolHint: hintFor(sentence) });
   }
   if (steps.length < MAX_STEPS - 1) push(playbook.act);
