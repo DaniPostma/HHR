@@ -118,7 +118,7 @@ std::string build_app_html() {
 
   out += svg_icons_js();
   out += R"HTML(
-  let state = { version: '3.5.2', model: 'kilo-auto/free', mode: 'build', thinkingLevel: 'hyper', approvalMode: 'auto', models: ['kilo-auto/free'], cwd: '.' };
+  let state = { version: '3.5.3', model: 'kilo-auto/free', mode: 'build', thinkingLevel: 'hyper', approvalMode: 'auto', models: ['kilo-auto/free'], cwd: '.' };
   let sessions = [{ id: 's_init', title: 'New chat', turns: [] }];
   let activeSessIdx = 0;
   let running = false;

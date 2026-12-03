@@ -43,8 +43,8 @@ function buildNativeAddon(options = {}) {
   const sources = listCppSources();
   execFileSync(
     compiler,
-    ['-std=c++17', '-shared', '-fPIC', '-O2', '-Wall', '-Wextra', ...sources, '-o', outNode, '-ldl', '-pthread'],
-    { stdio: options.quiet ? 'ignore' : 'inherit', timeout: 30000 },
+    ['-std=c++17', '-shared', '-fPIC', '-O2', '-pipe', '-Wall', '-Wextra', ...sources, '-o', outNode, '-ldl', '-pthread'],
+    { stdio: options.quiet ? 'ignore' : 'inherit', timeout: 90000 },
   );
   return { ok: true, cached: false, path: outNode, sources: sources.map((s) => path.basename(s)) };
 }
