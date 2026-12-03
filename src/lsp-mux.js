@@ -158,17 +158,24 @@ class JsonRpcStreamFramer {
       safety += 1;
       if (this.state === 'HEADER') {
         if (!this.buffer.length) break;
-        // try CRLFCRLF first then LFLF bc some buggy python servers skip \r
-        let sepIdx = this.buffer.indexOf('\r\n\r\n');
-        let sepLen = 4;
-        if (sepIdx === -1) {
-          sepIdx = this.buffer.indexOf('\n\n');
+        // Pick whichever header separator appears earliest (\r\n\r\n vs \n\n) so
+        // mixed-EOL frames in the same buffer never swallow adjacent packets.
+        const crlfIdx = this.buffer.indexOf('\r\n\r\n');
+        const lfIdx = this.buffer.indexOf('\n\n');
+        let sepIdx = -1;
+        let sepLen = 0;
+        if (crlfIdx !== -1 && (lfIdx === -1 || crlfIdx <= lfIdx)) {
+          sepIdx = crlfIdx;
+          sepLen = 4;
+        } else if (lfIdx !== -1) {
+          sepIdx = lfIdx;
           sepLen = 2;
         }
         if (sepIdx === -1) {
           // header hasn't finished arriving unless it blew past maxHeaderBytes (garbage on stdout!)
           if (this.buffer.length > this.maxHeaderBytes) {
-            const clPos = this.buffer.indexOf('Content-Length:');
+            const lowerAscii = this.buffer.toString('ascii').toLowerCase();
+            const clPos = lowerAscii.indexOf('content-length:');
             if (clPos > 0) {
               // salvage by discarding non-LSP noise printed before Content-Length
               this.malformedPackets += 1;
@@ -363,21 +370,25 @@ function analyzeBufferOffline(buffer, workspaceRoot = process.cwd()) {
   if (!text) return { diagnostics, symbols, imports };
 
   const lines = text.split(/\r?\n/);
-  // stack-based delimiter + quote tracker — handles JS/TS/C/Rust/Go/JSON syntax checks cleanly without regex lies
+  // stack-based delimiter + quote tracker — handles JS/TS template ${...} holes and /regex/ literals cleanly
   const stack = [];
   const pairs = { '(': ')', '[': ']', '{': '}' };
   const closers = { ')': '(', ']': '[', '}': '{' };
+  const isJsLike = lang === 'javascript' || lang === 'typescript';
   let inSingle = false;
   let inDouble = false;
   let inTemplate = false;
   let inBlockComment = false;
+  let inRegex = false;
+  let inRegexClass = false;
+  let prevNonWs = '';
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const rawLine = lines[lineIdx];
     const trimmed = rawLine.trim();
 
     // grab JS/TS/Python/Go/Rust symbol defs on each line for documentSymbol + hover
-    if (lang === 'javascript' || lang === 'typescript') {
+    if (isJsLike) {
       const fnMatch = rawLine.match(/^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)/);
       if (fnMatch) {
         symbols.push({ name: fnMatch[1], kind: 'function', line: lineIdx, detail: `function ${fnMatch[1]}(${fnMatch[2].trim()})` });
@@ -440,6 +451,8 @@ function analyzeBufferOffline(buffer, workspaceRoot = process.cwd()) {
 
     // character-by-character delimiter scan for unmatched braces/brackets/parens
     let inLineComment = false;
+    inRegex = false;
+    inRegexClass = false;
     for (let col = 0; col < rawLine.length; col++) {
       const ch = rawLine[col];
       const next = col + 1 < rawLine.length ? rawLine[col + 1] : '';
@@ -448,30 +461,50 @@ function analyzeBufferOffline(buffer, workspaceRoot = process.cwd()) {
         continue;
       }
       if (inLineComment) break;
+      if (inRegex) {
+        if (ch === '\\') { col += 1; continue; }
+        if (ch === '[' && !inRegexClass) { inRegexClass = true; continue; }
+        if (ch === ']' && inRegexClass) { inRegexClass = false; continue; }
+        if (ch === '/' && !inRegexClass) { inRegex = false; prevNonWs = '/'; }
+        continue;
+      }
       if (inSingle) {
         if (ch === '\\') { col += 1; continue; }
-        if (ch === "'") inSingle = false;
+        if (ch === "'") { inSingle = false; prevNonWs = "'"; }
         continue;
       }
       if (inDouble) {
         if (ch === '\\') { col += 1; continue; }
-        if (ch === '"') inDouble = false;
+        if (ch === '"') { inDouble = false; prevNonWs = '"'; }
         continue;
       }
       if (inTemplate) {
         if (ch === '\\') { col += 1; continue; }
-        if (ch === '`') inTemplate = false;
+        if (ch === '$' && next === '{') {
+          stack.push({ ch: '${', expected: '}', line: lineIdx, col, isTemplateExpr: true });
+          inTemplate = false;
+          prevNonWs = '{';
+          col += 1;
+          continue;
+        }
+        if (ch === '`') { inTemplate = false; prevNonWs = '`'; }
         continue;
       }
       if (lang === 'python' && ch === '#') { inLineComment = true; continue; }
       if (ch === '/' && next === '/') { inLineComment = true; continue; }
       if (ch === '/' && next === '*') { inBlockComment = true; col += 1; continue; }
+      if (isJsLike && ch === '/' && next !== '/' && next !== '*' && (!prevNonWs || '=(:[,!?;&|+-*%^~{}<>'.includes(prevNonWs))) {
+        inRegex = true;
+        inRegexClass = false;
+        continue;
+      }
       if (ch === "'") { inSingle = true; continue; }
       if (ch === '"') { inDouble = true; continue; }
-      if (ch === '`' && (lang === 'javascript' || lang === 'typescript')) { inTemplate = true; continue; }
+      if (ch === '`' && isJsLike) { inTemplate = true; continue; }
 
       if (pairs[ch]) {
-        stack.push({ ch, expected: pairs[ch], line: lineIdx, col });
+        stack.push({ ch, expected: pairs[ch], line: lineIdx, col, isTemplateExpr: false });
+        prevNonWs = ch;
       } else if (closers[ch]) {
         if (!stack.length) {
           diagnostics.push({
@@ -493,8 +526,12 @@ function analyzeBufferOffline(buffer, workspaceRoot = process.cwd()) {
             });
           } else {
             stack.pop();
+            if (top.isTemplateExpr) inTemplate = true;
           }
         }
+        prevNonWs = ch;
+      } else if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+        prevNonWs = ch;
       }
     }
     // single/double quotes cannot span bare newlines in JS/Py/Rust/Go/C/JSON
