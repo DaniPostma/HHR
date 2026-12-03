@@ -5,6 +5,7 @@
 const os = require('node:os');
 const path = require('node:path');
 const { visibleWidth, stripAnsi, clip, padRight } = require('../ansi');
+const { isNoColor, isAsciiMode, clipPreserveSurface } = require('./rich-widgets');
 // border glyph presets — rounded default, ascii when HHR_ASCII=1
 const BORDER_SETS = {
   rounded: { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│', bar: '┃', thumb: '┃', mark: '▎', up: '↑', down: '↓' },
@@ -14,7 +15,7 @@ const BORDER_SETS = {
 // fg/attr-only ANSI wrappers — never emit \x1b[0m or surface bg leaks to terminal grey
 function styleFn(code, reset = '\x1b[39m') {
   return (text) => {
-    if (process.env.NO_COLOR) return String(text == null ? '' : text);
+    if (isNoColor()) return String(text == null ? '' : text);
     return `\x1b[${code}m${String(text == null ? '' : text)}${reset}`;
   };
 }
@@ -94,8 +95,8 @@ function formatTokenBarRow(usedTokens, limitTokens, innerWidth) {
   const limit = Math.max(1, Number(limitTokens) || 128000);
   const ratio = Math.max(0, Math.min(1, used / limit));
   const pct = Math.round(ratio * 100);
-  const label = `${pct}% · ${formatCompactTokens(used)}/${formatCompactTokens(limit)}`;
-  const ascii = process.env.HHR_ASCII === '1';
+  const ascii = isAsciiMode();
+  const label = `${pct}% ${ascii ? '|' : '·'} ${formatCompactTokens(used)}/${formatCompactTokens(limit)}`;
 
   // color thresholds: <60% violet, 60-85% warn, >=85% bad
   const fillPainter = ratio >= 0.85 ? paint.bad : ratio >= 0.6 ? paint.warn : paint.violet;
@@ -124,7 +125,7 @@ function formatShortCwd(cwdPath) {
 function frameBoxRow(innerText, outerWidth, borderSet, rightWallGlyph = null) {
   const total = Math.max(6, Math.floor(outerWidth));
   const innerWidth = total - 4;
-  const clipped = clip(String(innerText == null ? '' : innerText), innerWidth);
+  const clipped = clipPreserveSurface(String(innerText == null ? '' : innerText), innerWidth);
   const padded = padRight(clipped, innerWidth);
   const rightWall = rightWallGlyph === borderSet.thumb
     ? paint.accent(borderSet.thumb)
@@ -144,7 +145,8 @@ function buildSectionHeader(label, innerWidth, borderSet) {
 
 // single-width glyph + label + value row clipped safely to innerWidth
 function buildFieldRow(glyph, glyphPainter, label, value, valuePainter, innerWidth) {
-  const safeVal = cleanText(value) || '—';
+  const emptyDash = isAsciiMode() ? '-' : '—';
+  const safeVal = cleanText(value) || emptyDash;
   const left = `${glyphPainter(glyph)} ${paint.dim(label + ':')} `;
   const avail = Math.max(1, innerWidth - visibleWidth(left));
   return left + valuePainter(clip(safeVal, avail));
@@ -179,8 +181,11 @@ function buildBottomBorder(outer, borderSet, canScrollDown) {
 // build full scrollable telemetry rows and slice to viewport with right-rail scrollbar
 function renderSidebar(width, options = {}) {
   const outer = Math.max(12, Math.floor(Number(width) || 32));
-  const ascii = process.env.HHR_ASCII === '1';
+  const ascii = isAsciiMode();
   const borderSet = ascii ? BORDER_SETS.ascii : BORDER_SETS.rounded;
+  const glyphs = ascii
+    ? { dot: '*', diamond: '+', tri: '>', horizon: '*', ok: '+', bad: 'x', skip: '>', pending: 'o', bullet: '-', dash: '-', sep: '|' }
+    : { dot: '●', diamond: '◆', tri: '▸', horizon: '◈', ok: '✓', bad: '✗', skip: '↷', pending: '○', bullet: '·', dash: '—', sep: '·' };
   const collapsed = Boolean(options.collapsed);
   const nowMs = Date.now();
 
@@ -216,7 +221,7 @@ function renderSidebar(width, options = {}) {
     ? `u:${options.messageBreakdown.user || 0} a:${options.messageBreakdown.assistant || 0} t:${options.messageBreakdown.tool || 0}`
     : `${msgCount} msgs`;
   const ageText = formatRelAge(options.startedAt, nowMs);
-  contentRows.push(paint.dim(`${ageText} · ${msgBreak}`));
+  contentRows.push(paint.dim(`${ageText} ${glyphs.sep} ${msgBreak}`));
   if (options.lastMessage) {
     const prevLines = wrapPlainLines(options.lastMessage, innerWidth).slice(0, 1);
     for (const pl of prevLines) contentRows.push(paint.dim(pl));
@@ -230,15 +235,15 @@ function renderSidebar(width, options = {}) {
   const tpsValid = Number.isFinite(Number(usage.tokensPerSec)) && Number(usage.tokensPerSec) > 0;
   const tpsText = tpsValid ? `${Number(usage.tokensPerSec).toFixed(1)} t/s` : 'idle';
   const ttftRaw = Number(usage.ttftMs != null ? usage.ttftMs : options.ttftMs);
-  const ttftMs = Number.isFinite(ttftRaw) && ttftRaw > 0 ? `${Math.round(ttftRaw)}ms` : '—';
+  const ttftMs = Number.isFinite(ttftRaw) && ttftRaw > 0 ? `${Math.round(ttftRaw)}ms` : glyphs.dash;
   const gwStatus = options.thinking ? 'active' : 'ready';
   const accessMode = cleanText(options.permissionMode || 'auto');
 
   contentRows.push(buildSectionHeader('MODEL', innerWidth, borderSet));
-  contentRows.push(buildFieldRow('●', options.thinking ? paint.warn : paint.ok, 'Gateway', `${providerName} (${gwStatus})`, paint.fg, innerWidth));
-  contentRows.push(buildFieldRow('◆', paint.violet, 'Model', modelName, paint.violet, innerWidth));
-  contentRows.push(buildFieldRow('▸', tpsValid ? paint.ok : paint.dim, 'Speed', `${tpsText} · TTFT ${ttftMs}`, tpsValid ? paint.ok : paint.dim, innerWidth));
-  contentRows.push(buildFieldRow('●', accessMode === 'full-access' ? paint.bad : paint.ok, 'Access', accessMode, paint.fg, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.dot, options.thinking ? paint.warn : paint.ok, 'Gateway', `${providerName} (${gwStatus})`, paint.fg, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.diamond, paint.violet, 'Model', modelName, paint.violet, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.tri, tpsValid ? paint.ok : paint.dim, 'Speed', `${tpsText} ${glyphs.sep} TTFT ${ttftMs}`, tpsValid ? paint.ok : paint.dim, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.dot, accessMode === 'full-access' ? paint.bad : paint.ok, 'Access', accessMode, paint.fg, innerWidth));
   contentRows.push('');
 
   // 3. TOKENS & CACHE
@@ -257,9 +262,9 @@ function renderSidebar(width, options = {}) {
     : (inTok + outTok);
 
   contentRows.push(buildSectionHeader('TOKENS & CACHE', innerWidth, borderSet));
-  contentRows.push(buildFieldRow('▸', paint.fg, 'In / Out', `${formatCompactTokens(inTok)} / ${formatCompactTokens(outTok)}`, paint.fg, innerWidth));
-  contentRows.push(buildFieldRow('▸', cacheReadTok > 0 ? paint.ok : paint.dim, 'Cache R/W', `${formatCompactTokens(cacheReadTok)} (${cacheHitPct}%) / ${formatCompactTokens(cacheWriteTok)}`, paint.dim, innerWidth));
-  contentRows.push(buildFieldRow('▸', hasCost ? paint.warn : paint.ok, 'Cost', hasCost ? estCost : `${estCost} (free route)`, hasCost ? paint.warn : paint.ok, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.tri, paint.fg, 'In / Out', `${formatCompactTokens(inTok)} / ${formatCompactTokens(outTok)}`, paint.fg, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.tri, cacheReadTok > 0 ? paint.ok : paint.dim, 'Cache R/W', `${formatCompactTokens(cacheReadTok)} (${cacheHitPct}%) / ${formatCompactTokens(cacheWriteTok)}`, paint.dim, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.tri, hasCost ? paint.warn : paint.ok, 'Cost', hasCost ? estCost : `${estCost} (free route)`, hasCost ? paint.warn : paint.ok, innerWidth));
   contentRows.push(formatTokenBarRow(contextTok, contextLimit, innerWidth));
   contentRows.push('');
 
@@ -281,8 +286,8 @@ function renderSidebar(width, options = {}) {
     const barCells = innerWidth >= 20 ? 6 : innerWidth >= 14 ? 4 : 2;
     const fillCount = Math.round((pct / 100) * barCells);
     const miniBar = `${paint.ok((ascii ? '#' : '█').repeat(fillCount))}${paint.dim((ascii ? '-' : '░').repeat(Math.max(0, barCells - fillCount)))}`;
-    const statusGlyph = failedSteps > 0 ? paint.bad('✗') : pausedWf ? paint.warn(ascii ? '=' : '⏸') : (doneSteps === totalSteps ? paint.ok('✓') : paint.accent('●'));
-    const statusLabel = pausedWf ? `Paused · ${doneSteps}/${totalSteps}` : `${doneSteps}/${totalSteps} (${pct}%)`;
+    const statusGlyph = failedSteps > 0 ? paint.bad(glyphs.bad) : pausedWf ? paint.warn(ascii ? '=' : '⏸') : (doneSteps === totalSteps ? paint.ok(glyphs.ok) : paint.accent(glyphs.dot));
+    const statusLabel = pausedWf ? `Paused ${glyphs.sep} ${doneSteps}/${totalSteps}` : `${doneSteps}/${totalSteps} (${pct}%)`;
     const statusPrefix = `${statusGlyph} ${miniBar} `;
     contentRows.push(statusPrefix + clip(statusLabel, Math.max(1, innerWidth - visibleWidth(statusPrefix))));
     // Window 2 steps around the current active/pending step instead of locking to steps 1-2.
@@ -292,11 +297,11 @@ function renderSidebar(width, options = {}) {
       const sTitle = cleanText(step && step.title);
       if (!sTitle) continue;
       const st = String((step && step.status) || 'pending').toLowerCase();
-      const g = (st === 'done' || st === 'completed' || st === 'verified') ? paint.ok('✓')
-        : (st === 'failed' || st === 'error') ? paint.bad('✗')
-        : (st === 'active' || st === 'running') ? paint.accent('●')
-        : st === 'skipped' ? paint.dim(ascii ? '>' : '↷')
-        : paint.dim('○');
+      const g = (st === 'done' || st === 'completed' || st === 'verified') ? paint.ok(glyphs.ok)
+        : (st === 'failed' || st === 'error') ? paint.bad(glyphs.bad)
+        : (st === 'active' || st === 'running') ? paint.accent(glyphs.dot)
+        : st === 'skipped' ? paint.dim(glyphs.skip)
+        : paint.dim(glyphs.pending);
       contentRows.push(`${g} ${clip(sTitle, Math.max(1, innerWidth - 2))}`);
     }
     workflowEndIdx = contentRows.length - 1;
@@ -304,28 +309,28 @@ function renderSidebar(width, options = {}) {
   }
 
   const modFiles = Array.isArray(options.modifiedFiles) ? options.modifiedFiles : [];
-  const lastToolMs = Number.isFinite(Number(options.lastToolLatencyMs)) ? `${Math.round(Number(options.lastToolLatencyMs))}ms` : '—';
+  const lastToolMs = Number.isFinite(Number(options.lastToolLatencyMs)) ? `${Math.round(Number(options.lastToolLatencyMs))}ms` : glyphs.dash;
   const lastToolName = cleanText(options.lastToolName || '');
-  const lastToolDisplay = lastToolName ? `${lastToolName} · ${lastToolMs}` : lastToolMs;
+  const lastToolDisplay = lastToolName ? `${lastToolName} ${glyphs.sep} ${lastToolMs}` : lastToolMs;
   contentRows.push(buildSectionHeader('ACTIVE TOOLS & FILES', innerWidth, borderSet));
-  contentRows.push(buildFieldRow('▸', paint.accent, 'Modified', modFiles.length ? `${modFiles.length} file(s)` : '0 files', paint.fg, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.tri, paint.accent, 'Modified', modFiles.length ? `${modFiles.length} file(s)` : '0 files', paint.fg, innerWidth));
   const shownFiles = modFiles.length > 4 ? 3 : 4;
   for (const mf of modFiles.slice(0, shownFiles)) {
-    contentRows.push(paint.dim(`  · ${clip(cleanText(path.basename(String(mf))), Math.max(1, innerWidth - 4))}`));
+    contentRows.push(paint.dim(`  ${glyphs.bullet} ${clip(cleanText(path.basename(String(mf))), Math.max(1, innerWidth - 4))}`));
   }
   if (modFiles.length > 4) {
-    contentRows.push(paint.dim(clip(`  · +${modFiles.length - shownFiles} more`, innerWidth)));
+    contentRows.push(paint.dim(clip(`  ${glyphs.bullet} +${modFiles.length - shownFiles} more`, innerWidth)));
   }
-  contentRows.push(buildFieldRow('▸', lastToolName ? paint.ok : paint.dim, 'Last tool', lastToolDisplay, lastToolName ? paint.fg : paint.dim, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.tri, lastToolName ? paint.ok : paint.dim, 'Last tool', lastToolDisplay, lastToolName ? paint.fg : paint.dim, innerWidth));
   contentRows.push('');
 
   // 5. WORKSPACE & SYSTEM (strictly single-width glyphs — zero 2-cell emojis)
   const git = options.git && typeof options.git === 'object' ? options.git : null;
   const branch = git && git.isRepo ? (git.branch || 'HEAD') : 'no-git';
-  const dirtyText = git && git.isRepo ? (git.dirty ? `${git.totalChanged} dirty` : 'clean') : '—';
+  const dirtyText = git && git.isRepo ? (git.dirty ? `${git.totalChanged} dirty` : 'clean') : glyphs.dash;
   const aheadBehind = git && git.isRepo && (git.ahead || git.behind) ? ` +${git.ahead || 0}/-${git.behind || 0}` : '';
   const cwdLabel = formatShortCwd(options.cwd || process.cwd());
-  const hhrVer = cleanText(options.hhrVersion || '3.5.2');
+  const hhrVer = cleanText(options.hhrVersion || '3.5.3');
   const memUsage = process.memoryUsage();
   const fmtMb = (bytes) => Math.round(bytes / (1024 * 1024)).toLocaleString('en-US');
   const rssMb = fmtMb(memUsage.rss);
@@ -334,11 +339,11 @@ function renderSidebar(width, options = {}) {
 
   contentRows.push(buildSectionHeader('WORKSPACE & SYSTEM', innerWidth, borderSet));
   const gitContentIndex = contentRows.length;
-  contentRows.push(buildFieldRow('▸', paint.accent, 'Git', `${branch}${aheadBehind} (${dirtyText})`, git && git.dirty ? paint.warn : paint.ok, innerWidth));
-  contentRows.push(buildFieldRow('▸', paint.dim, 'Cwd', cwdLabel, paint.dim, innerWidth));
-  contentRows.push(buildFieldRow('●', paint.ok, 'HHR', `v${hhrVer} · Node ${process.version}`, paint.fg, innerWidth));
-  contentRows.push(buildFieldRow('◈', paint.accent, 'Horizon', `${thinkingLevel} reasoning`, paint.fg, innerWidth));
-  contentRows.push(buildFieldRow('▸', paint.dim, 'Memory', `${rssMb} MB RSS (${heapUsedMb}M heap)`, paint.dim, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.tri, paint.accent, 'Git', `${branch}${aheadBehind} (${dirtyText})`, git && git.dirty ? paint.warn : paint.ok, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.tri, paint.dim, 'Cwd', cwdLabel, paint.dim, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.dot, paint.ok, 'HHR', `v${hhrVer} ${glyphs.sep} Node ${process.version}`, paint.fg, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.horizon, paint.accent, 'Horizon', `${thinkingLevel} reasoning`, paint.fg, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.tri, paint.dim, 'Memory', `${rssMb} MB RSS (${heapUsedMb}M heap)`, paint.dim, innerWidth));
 
   // clamp scrollOffset against available viewport height
   const contentHeight = contentRows.length;
