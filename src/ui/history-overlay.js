@@ -5,11 +5,20 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { visibleWidth, clip } = require('../ansi');
+const {
+  isNoColor,
+  isAsciiMode,
+  renderModalTopBorder,
+  formatScrolledInputValue,
+  createSurfaceRowFormatter,
+  computeScrollbarThumb,
+  highlightQueryMatches,
+} = require('./rich-widgets');
 
 const MAX_HISTORY_ENTRIES = 500;
 
 function paint(open, close, text) {
-  if (process.env.NO_COLOR) return String(text == null ? '' : text);
+  if (isNoColor()) return String(text == null ? '' : text);
   return `${open}${String(text == null ? '' : text)}${close}`;
 }
 
@@ -83,7 +92,8 @@ function renderHistoryOverlay(termW, termH, state = {}) {
   const h = Math.max(14, Math.floor(Number(termH) || 24));
   const boxW = Math.min(76, Math.max(44, w - 8));
   const inner = boxW - 4;
-  const ascii = process.env.HHR_ASCII === '1';
+  const ascii = isAsciiMode();
+  const noColor = isNoColor();
   const b = ascii
     ? { tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|' }
     : { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│' };
@@ -97,33 +107,50 @@ function renderHistoryOverlay(termW, termH, state = {}) {
     : 0;
   const slice = matches.slice(start, start + maxVisible);
 
-  const bgWrap = (txt) => (process.env.NO_COLOR ? txt : `\x1b[48;5;235m${txt}\x1b[49m`);
   const border = (s) => paint('\x1b[38;5;75m', '\x1b[39m', s);
-  const fillRow = (content, rowBg = null) => {
-    const body = visibleWidth(content) > inner ? clip(content, inner) : `${content}${' '.repeat(Math.max(0, inner - visibleWidth(content)))}`;
-    if (rowBg && !process.env.NO_COLOR) return `${border(b.v)} ${rowBg}${body}\x1b[39;48;5;235m ${border(b.v)}`;
-    return bgWrap(`${border(b.v)} ${body} ${border(b.v)}`);
-  };
+  const { wrapBg: bgWrap, fillRow } = createSurfaceRowFormatter({
+    inner,
+    borderChar: b.v,
+    borderPaint: border,
+    surfaceBg: '\x1b[48;5;235m',
+    noColor,
+  });
 
-  const title = ` Prompt History (${matches.length}) `;
-  const topDashes = Math.max(1, boxW - 2 - visibleWidth(title));
+  const countLabel = matches.length > maxVisible
+    ? `${start + 1}-${start + slice.length}/${matches.length}`
+    : `${matches.length}`;
+  const title = ` Prompt History (${countLabel}) `;
+  const shownQuery = formatScrolledInputValue(query, Math.max(4, inner - 9));
   const lines = [
-    bgWrap(border(`${b.tl}${b.h}`) + paint('\x1b[1;38;5;255m', '\x1b[22;39m', clip(title, boxW - 4)) + border(`${b.h.repeat(Math.max(0, topDashes - 1))}${b.tr}`)),
-    fillRow(`${paint('\x1b[38;5;209m', '\x1b[39m', 'Search: ')}${paint('\x1b[38;5;255m', '\x1b[39m', query)}${paint('\x1b[7m', '\x1b[27m', ' ')}`),
-    fillRow(paint('\x1b[38;5;240m', '\x1b[39m', (ascii ? '-' : '─').repeat(inner))),
+    bgWrap(renderModalTopBorder(boxW, b, title, border, (t) => paint('\x1b[1;38;5;255m', '\x1b[22;39m', t))),
+    fillRow(`${paint('\x1b[38;5;209m', '\x1b[39m', 'Search: ')}${paint('\x1b[38;5;255m', '\x1b[39m', shownQuery)}${paint('\x1b[7m', '\x1b[27m', ' ')}`),
+    fillRow(paint('\x1b[38;5;240m', '\x1b[39m', b.h.repeat(inner))),
   ];
   const rowOffsets = [];
   if (!slice.length) {
     lines.push(fillRow(paint('\x1b[2m', '\x1b[22m', query ? `No prompts matching "${query}"` : 'No saved prompt history yet.')));
   } else {
+    const chev = ascii ? '> ' : '› ';
+    const thumbChar = ascii ? '#' : '┃';
+    const sb = computeScrollbarThumb(matches.length, slice.length, start, slice.length);
     for (let i = 0; i < slice.length; i += 1) {
       const idx = start + i;
       const active = idx === sel;
+      const prefix = active ? paint('\x1b[1;38;5;255m', '\x1b[22;39m', chev) : '  ';
+      const entryStyled = highlightQueryMatches(slice[i], query, inner - 3, {
+        baseOpen: active ? '\x1b[1;38;5;255m' : '\x1b[38;5;252m',
+        baseClose: '\x1b[22;39m',
+        matchOpen: '\x1b[1;38;5;214m',
+        matchClose: '\x1b[22;39m',
+      });
+      const inThumb = sb.scrollable && i >= sb.thumbStart && i < sb.thumbStart + sb.thumbSize;
       rowOffsets.push({ index: idx, rowOffset: lines.length });
-      lines.push(fillRow(paint(active ? '\x1b[1;38;5;255m' : '\x1b[38;5;252m', '\x1b[22;39m', `${active ? '› ' : '  '}${clip(slice[i], inner - 3)}`), active ? '\x1b[48;5;238m' : null));
+      lines.push(fillRow(`${prefix}${entryStyled}`, active ? '\x1b[48;5;238m' : null, inThumb ? thumbChar : null));
     }
   }
-  lines.push(fillRow(paint('\x1b[2m', '\x1b[22m', 'Type fuzzy filter · ↑/↓ select · Enter/Click fill · Esc close')));
+  const sep = ascii ? '|' : '·';
+  const arrows = ascii ? '^/v' : '↑/↓';
+  lines.push(fillRow(paint('\x1b[2m', '\x1b[22m', `Type fuzzy filter ${sep} ${arrows} select ${sep} Enter/Click fill ${sep} Esc close`)));
   lines.push(bgWrap(border(`${b.bl}${b.h.repeat(Math.max(1, boxW - 2))}${b.br}`)));
 
   const startY = Math.max(1, Math.min(Math.max(1, h - lines.length - 1), Math.floor((h - lines.length) / 2)));
