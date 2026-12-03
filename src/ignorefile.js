@@ -97,6 +97,12 @@ function compileGlob(pattern) {
   let index = 0;
   while (index < length) {
     const char = chars[index];
+    if (char === '\\' && index + 1 < length) {
+      const next = chars[index + 1];
+      source += /[.+^${}()|[\]\\*?]/.test(next) ? `\\${next}` : next;
+      index += 2;
+      continue;
+    }
     if (char === '*') {
       if (chars[index + 1] !== '*') {
         source += '[^/]*';
@@ -149,7 +155,8 @@ function parseRule(rawLine, base) {
   } else if (line.startsWith('\\!') || line.startsWith('\\#')) {
     line = line.slice(1); // escaped literal '!' / '#'
   }
-  line = line.split('\\!').join('!').split('\\#').join('#').replace(/\\/g, '/');
+  // Preserve backslash escapes for glob/whitespace characters while unescaping \! / \# / \space.
+  line = line.replace(/\\([!# ])/g, '$1');
   if (!line || line === '.' || line === '..' || line.includes('//')) return null;
   let dirOnly = false;
   if (line.endsWith('/')) {
@@ -161,9 +168,9 @@ function parseRule(rawLine, base) {
   const body = anchored && line.startsWith('/') ? line.slice(1) : line;
   if (!body || body === '.' || body === '..') return null;
   const rule = { negated, dirOnly, anchored, base: base || '', regex: new RegExp(`^${compileGlob(body)}$`) };
-  // Plain bare names (no glob syntax) are remembered so ignoredDirs() can
-  // offer a literal prune set.
-  if (!anchored && !/[*?[\]]/.test(body)) rule.literal = body;
+  // Plain bare names (no glob or backslash-escape syntax) are remembered so
+  // ignoredDirs() can offer a literal prune set.
+  if (!anchored && !/[*?[\]\\]/.test(body)) rule.literal = body;
   return rule;
 }
 
@@ -285,17 +292,21 @@ function buildMatcher(rootAbs) {
   };
 }
 
-// mtime stamp of the root's .gitignore when present, else of the root
-// directory itself, so creating/removing the root ignore file also
-// invalidates the cache entry.
+// Stamp across the root directory and all discovered .gitignore files up to
+// MAX_GITIGNORE_DEPTH so edits to nested .gitignore files bust the cache too.
 function rootStamp(rootAbs) {
-  for (const candidate of [path.join(rootAbs, IGNORE_FILE), rootAbs]) {
+  const parts = [];
+  try {
+    const rStat = fs.statSync(rootAbs);
+    parts.push(`root:${Math.round(rStat.mtimeMs * 1000)}`);
+  } catch (_) {}
+  for (const file of collectIgnoreFiles(rootAbs)) {
     try {
-      const stat = fs.statSync(candidate);
-      return `${stat.size}:${Math.round(stat.mtimeMs * 1000)}`;
+      const st = fs.statSync(file.abs);
+      parts.push(`${file.base || '.'}:${st.size}:${Math.round(st.mtimeMs * 1000)}`);
     } catch (_) {}
   }
-  return 'missing';
+  return parts.length ? parts.join('|') : 'missing';
 }
 
 function parseGitignore(root) {
