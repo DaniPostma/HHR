@@ -416,6 +416,15 @@ class HybridCorpusIndex {
     for (const [term, docMap] of this.postings.entries()) {
       if (docMap.delete(id) && docMap.size === 0) {
         this.postings.delete(term);
+        this.vocab.delete(term);
+        const grams = extractTrigrams(term);
+        for (let g = 0; g < grams.length; g += 1) {
+          const bucket = this.trigrams.get(grams[g]);
+          if (bucket) {
+            bucket.delete(term);
+            if (bucket.size === 0) this.trigrams.delete(grams[g]);
+          }
+        }
       }
     }
     this._recomputeAverages();
@@ -513,15 +522,15 @@ class HybridCorpusIndex {
     const expandedTerms = [];
     for (let i = 0; i < parsed.terms.length; i++) {
       const t = parsed.terms[i];
-      expandedTerms.push({ term: t, weight: STOPWORDS.has(t) ? 0.35 : 1.0, exact: true });
+      expandedTerms.push({ term: t, groupIdx: i, weight: STOPWORDS.has(t) ? 0.35 : 1.0, exact: true });
       const parts = tokenizeIdentifierParts(t);
       for (let p = 0; p < parts.length; p++) {
-        if (parts[p] !== t) expandedTerms.push({ term: parts[p], weight: 0.65, exact: false });
+        if (parts[p] !== t) expandedTerms.push({ term: parts[p], groupIdx: i, weight: 0.65, exact: false });
       }
       if (allowFuzzy && (!this.postings.has(t) || this.postings.get(t).size === 0)) {
         const fuzzyMatches = this.suggestFuzzy(t, { limit: 3 });
         for (let f = 0; f < fuzzyMatches.length; f++) {
-          expandedTerms.push({ term: fuzzyMatches[f].term, weight: 0.45 / (fuzzyMatches[f].distance + 1), exact: false, fuzzyFrom: t });
+          expandedTerms.push({ term: fuzzyMatches[f].term, groupIdx: i, weight: 0.45 / (fuzzyMatches[f].distance + 1), exact: false, fuzzyFrom: t });
         }
       }
     }
@@ -531,7 +540,8 @@ class HybridCorpusIndex {
       const doc = eligible[di];
       let totalScore = 0;
       const matchedTerms = [];
-      const clusterPositions = [];
+      const matchedGroups = new Set();
+      const clusterEntries = [];
 
       for (let qi = 0; qi < expandedTerms.length; qi++) {
         const qt = expandedTerms[qi];
@@ -550,8 +560,9 @@ class HybridCorpusIndex {
         const fieldScore = idf * ((pseudoTf * (this.k1 + 1)) / (pseudoTf + this.k1));
         totalScore += fieldScore * qt.weight;
         matchedTerms.push(qt.term);
+        matchedGroups.add(qt.groupIdx);
         for (let p = 0; p < posting.positions.length && p < 16; p++) {
-          clusterPositions.push(posting.positions[p]);
+          clusterEntries.push({ pos: posting.positions[p], groupIdx: qt.groupIdx });
         }
       }
 
@@ -566,12 +577,13 @@ class HybridCorpusIndex {
         }
       }
 
-      // reward documents where distinct query words appear tightly clustered near each other
-      if (clusterPositions.length >= 2 && parsed.terms.length >= 2) {
-        clusterPositions.sort((a, b) => a - b);
+      // reward documents where >= 2 distinct query terms appear tightly clustered near each other
+      if (matchedGroups.size >= 2 && clusterEntries.length >= 2) {
+        clusterEntries.sort((a, b) => a.pos - b.pos);
         let minSpan = Infinity;
-        for (let i = 1; i < clusterPositions.length; i++) {
-          const gap = clusterPositions[i] - clusterPositions[i - 1];
+        for (let i = 1; i < clusterEntries.length; i++) {
+          if (clusterEntries[i].groupIdx === clusterEntries[i - 1].groupIdx) continue;
+          const gap = clusterEntries[i].pos - clusterEntries[i - 1].pos;
           if (gap > 0 && gap < minSpan) minSpan = gap;
         }
         if (minSpan < 16) totalScore += (16 - minSpan) * 0.22;
@@ -759,17 +771,17 @@ class WorkspaceHybridSearcher {
         let st = null;
         try { st = this.fs.statSync(fullPath); } catch (_) { continue; }
         if (!st || st.size > this.maxFileBytes) continue;
-        const mtime = Math.floor(Number(st.mtimeMs) || 0);
-        if (!force && this.mtimes.get(relPath) === mtime && this.index.docs.has(relPath)) continue;
+        const mtimeStamp = `${Math.floor(Number(st.mtimeMs) || 0)}:${st.size}`;
+        if (!force && this.mtimes.get(relPath) === mtimeStamp && this.index.docs.has(relPath)) continue;
 
         let buf = null;
         try { buf = this.fs.readFileSync(fullPath); } catch (_) { continue; }
         if (!buf || buf.includes(0)) continue;
         const text = buf.toString('utf8');
         this.index.addDocument({ id: relPath, path: relPath, text });
-        this.mtimes.set(relPath, mtime);
+        this.mtimes.set(relPath, mtimeStamp);
         indexed += 1;
-        if (scanned >= this.maxFileBytes) break;
+        if (scanned >= this.maxFiles) break;
       }
     }
 
@@ -791,7 +803,7 @@ class WorkspaceHybridSearcher {
     const direct = this.index.search(rawQuery, options);
     if (direct.length > 0 || options.synonyms === false) return direct;
 
-    // fallback: expand bare query words with engineering synonyms when direct match + typos came up empty
+    // fallback: expand bare query words with engineering synonyms while preserving structured filters
     const parsed = parseStructuredQuery(rawQuery);
     if (!parsed.terms.length) return direct;
     const altTerms = [];
@@ -800,7 +812,13 @@ class WorkspaceHybridSearcher {
       for (let s = 0; s < syns.length; s++) altTerms.push(syns[s]);
     }
     if (!altTerms.length) return direct;
-    const altQuery = altTerms.slice(0, 6).join(' ');
+    const filterParts = [
+      ...parsed.filters.ext.map((e) => `ext:${e}`),
+      ...parsed.filters.path.map((p) => `path:${p}`),
+      ...parsed.filters.lang.map((l) => `lang:${l}`),
+      ...parsed.excludes.map((ex) => `-${ex}`),
+    ];
+    const altQuery = [...filterParts, ...altTerms.slice(0, 6)].join(' ');
     const expandedHits = this.index.search(altQuery, options);
     return expandedHits.map((h) => ({ ...h, viaSynonym: true, score: Number((h.score * 0.6).toFixed(4)) }));
   }
