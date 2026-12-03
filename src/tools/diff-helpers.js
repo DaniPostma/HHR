@@ -90,10 +90,131 @@ function buildAddedFileDiff(content, label) {
   return [`--- /dev/null`, `+++ b/${label}`, `@@ -0,0 +1,${lines.length} @@`, ...shown].join('\n');
 }
 
+function normalizeTypographicAscii(line) {
+  return String(line == null ? '' : line)
+    .replace(/[\u2018\u2019\u201a\u201b]/g, "'")
+    .replace(/[\u201c\u201d\u201e\u201f]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/[\u00a0\u2002-\u200a\u202f\u205f\u3000]/g, ' ');
+}
+
+/**
+ * Multi-pass hunk locator inspired by Codex `seek_sequence`:
+ * tries exact line match first, then unique relaxed matches (`trimEnd`,
+ * `unicodeTrimEnd`, and `trim`) from `cursor` onward so repetitive blocks are
+ * never mis-patched.
+ */
+function seekHunkSequence(sourceLines, beforeLines, cursor = 0) {
+  const source = Array.isArray(sourceLines) ? sourceLines : [];
+  const before = Array.isArray(beforeLines) ? beforeLines : [];
+  const start = Math.max(0, Number(cursor) || 0);
+  if (!before.length || before.length > source.length - start) {
+    return { index: -1, mode: null };
+  }
+  const limit = source.length - before.length;
+  for (let at = start; at <= limit; at += 1) {
+    if (before.every((value, offset) => source[at + offset] === value)) {
+      return { index: at, mode: 'exact' };
+    }
+  }
+  const passes = [
+    ['trimEnd', (a, b) => a.trimEnd() === b.trimEnd()],
+    ['unicodeTrimEnd', (a, b) => normalizeTypographicAscii(a).trimEnd() === normalizeTypographicAscii(b).trimEnd()],
+    ['trim', (a, b) => a.trim() === b.trim()],
+    ['unicodeTrim', (a, b) => normalizeTypographicAscii(a).trim() === normalizeTypographicAscii(b).trim()],
+  ];
+  for (const [mode, eq] of passes) {
+    let hit = -1;
+    let count = 0;
+    for (let at = start; at <= limit; at += 1) {
+      if (before.every((value, offset) => eq(source[at + offset], value))) {
+        hit = at;
+        count += 1;
+        if (count > 1) break;
+      }
+    }
+    if (count === 1) return { index: hit, mode };
+  }
+  return { index: -1, mode: null };
+}
+
+function leadingWhitespace(line) {
+  const m = /^[ \t]*/.exec(String(line || ''));
+  return m ? m[0] : '';
+}
+
+function detectIndentShift(sourceSlice, beforeLines) {
+  let addPrefix = null;
+  let dropPrefix = null;
+  for (let i = 0; i < beforeLines.length; i += 1) {
+    if (!beforeLines[i].trim() && !sourceSlice[i].trim()) continue;
+    const srcLead = leadingWhitespace(sourceSlice[i]);
+    const patLead = leadingWhitespace(beforeLines[i]);
+    if (srcLead.startsWith(patLead)) {
+      if (dropPrefix !== null) return null;
+      const extra = srcLead.slice(patLead.length);
+      if (addPrefix === null) addPrefix = extra;
+      else if (addPrefix !== extra) return null;
+    } else if (patLead.startsWith(srcLead)) {
+      if (addPrefix !== null) return null;
+      const dropped = patLead.slice(srcLead.length);
+      if (dropPrefix === null) dropPrefix = dropped;
+      else if (dropPrefix !== dropped) return null;
+    } else {
+      return null;
+    }
+  }
+  return { addPrefix: addPrefix || '', dropPrefix: dropPrefix || '' };
+}
+
+/**
+ * Resolves replacement lines for a matched hunk while preserving existing
+ * source context lines and uniformly adapting added-line indentation on `trim`
+ * matches. Returns `null` if leading whitespace shifted inconsistently.
+ */
+function resolveHunkReplacement(sourceLines, hunkOps, matchIndex, mode) {
+  const ops = Array.isArray(hunkOps) ? hunkOps : [];
+  if (mode === 'exact') {
+    return ops.filter((op) => op.marker !== '-').map((op) => op.text);
+  }
+  const beforeLines = ops.filter((op) => op.marker !== '+').map((op) => op.text);
+  const sourceSlice = sourceLines.slice(matchIndex, matchIndex + beforeLines.length);
+  const needsReindent = mode === 'trim' || mode === 'unicodeTrim';
+  const shift = needsReindent ? detectIndentShift(sourceSlice, beforeLines) : { addPrefix: '', dropPrefix: '' };
+  if (!shift) return null;
+
+  const out = [];
+  let srcOffset = 0;
+  for (const op of ops) {
+    if (op.marker === ' ') {
+      out.push(sourceSlice[srcOffset]);
+      srcOffset += 1;
+    } else if (op.marker === '-') {
+      srcOffset += 1;
+    } else if (op.marker === '+') {
+      const line = op.text;
+      if (!line.trim()) {
+        out.push(line);
+      } else if (shift.addPrefix) {
+        out.push(`${shift.addPrefix}${line}`);
+      } else if (shift.dropPrefix && line.startsWith(shift.dropPrefix)) {
+        out.push(line.slice(shift.dropPrefix.length));
+      } else {
+        out.push(line);
+      }
+    }
+  }
+  return out;
+}
+
 module.exports = {
   hasUnifiedDiffMarkers,
   renderDiffLines,
   attachDiffLines,
   buildUnifiedDiff,
   buildAddedFileDiff,
+  normalizeTypographicAscii,
+  seekHunkSequence,
+  resolveHunkReplacement,
 };
