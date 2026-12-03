@@ -30,12 +30,14 @@ const { runSwarmCli } = require('./cmd-swarm');
 const { runTradeLaunch } = require('./launch-trade');
 const { runStudioLaunch } = require('./launch-studio');
 const { runAddAiCli } = require('./cmd-add-ai');
+const { runHhr2Cli } = require('./cmd-hhr2');
+const { runFlowCli } = require('./cmd-flow');
 
 const TUI_BOOT_FLAGS = new Set(['--god', '--tui']);
 const KNOWN_CLI_TOKENS = [
-  '--gui', '--hack', '--studio', '--crawl', '--forge', '--swarm', '--trade', '--add-ai',
+  '--hhr-2', '--flow', '--orchestrate', '--gui', '--hack', '--studio', '--crawl', '--forge', '--swarm', '--trade', '--add-ai',
   '--add-ai-tui', '--add-ai-gui', '--update', '--check-update', '--version', '--help',
-  'run', 'providers', 'skills', 'sessions', 'search', 'audit', 'bugswatter', 'todos',
+  'hhr-2', 'flow', 'orchestrate', 'run', 'providers', 'skills', 'sessions', 'search', 'audit', 'bugswatter', 'todos',
   'budget', 'licenses', 'dead-exports', 'setup-shell', 'doctor', 'diag', 'index', 'help', 'version',
   'gui', 'hack', 'studio', 'crawl', 'forge', 'swarm', 'trade', 'update',
 ];
@@ -75,6 +77,21 @@ function dispatchCli(args, repoRoot) {
 
   if (args.includes('--swarm') || args.some((a) => a.startsWith('--swarm=')) || args[0] === 'swarm') {
     runSwarmCli(args);
+    return true;
+  }
+
+  if (
+    args.some((a) => /^--(?:hhr-?2|orchestrate)(?:=|$)/.test(a))
+    || args[0] === 'hhr-2'
+    || args[0] === 'hhr2'
+    || args[0] === 'orchestrate'
+  ) {
+    runHhr2Cli(args);
+    return true;
+  }
+
+  if (args.includes('--flow') || args.some((a) => a.startsWith('--flow=')) || args[0] === 'flow') {
+    runFlowCli(args);
     return true;
   }
 

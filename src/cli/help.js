@@ -7,9 +7,9 @@ const { stripAnsi, visibleWidth } = require('../ansi');
 function readCliVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'package.json'), 'utf8'));
-    return pkg && pkg.version ? String(pkg.version) : '3.5.2';
+    return pkg && pkg.version ? String(pkg.version) : '3.5.3';
   } catch (_) {
-    return '3.5.2';
+    return '3.5.3';
   }
 }
 
@@ -146,6 +146,8 @@ function printMainUsage() {
       '  --crawl <target>      Live web crawler & markdown report synthesis (--gui, --max-pages)',
       '  --forge "<prompt>"    Interactive app/dashboard compiler (--gui, --theme, --out)',
       '  --swarm "<prompt>"    Multi-agent web/site swarm builder (--gui, --agents, --out)',
+      '  --hhr-2 ["<goal>"]    HHR-2 multi-agent DAG workflow orchestrator TUI/GUI (--gui, --blueprint)',
+      '  --flow ["<goal>"]     Compose & run multi-stage AI pipeline DAGs (--compose, --gates, --gui)',
       '  --trade [subcmd]      Solana market/wallet/backtest studio (wallet, scan, backtest, hub)',
       '  --add-ai <target>     Embed AI wiring into an app/repo (--add-ai-tui, --add-ai-gui)',
       '  -u, --update          Update HHR install atomically from GitHub / upstream',
@@ -153,6 +155,8 @@ function printMainUsage() {
       '  -h, --help, help      Print usage and exit',
       '',
       'Subcommands:',
+      '  hhr-2 ["<goal>"]      HHR-2 multi-agent DAG workflow orchestrator TUI/GUI (--gui, --blueprint)',
+      '  flow ["<goal>"]       Compose & run multi-stage AI workflow pipelines (--compose, --workers)',
       '  run "task"            One non-interactive run (--json, --provider <id>, --model <id>, --mode <m>)',
       '  audit [--json]        Run workspace security, dependency graph, and git diff risk audit',
       '  skills [--json]       List available built-in and local dynamic skills',
@@ -213,11 +217,15 @@ function printMainUsage() {
     ['--crawl <target>', 'Multi-host web crawler & report (--gui, --max-pages)'],
     ['--forge "<prompt>"', 'Single-shot app compiler (--gui, --theme, --out)'],
     ['--swarm "<prompt>"', 'Multi-agent site swarm (--gui, --agents, --out)'],
+    ['--hhr-2 ["<goal>"]', 'HHR-2 DAG workflow & agent orchestrator (--gui, --live)'],
+    ['--flow ["<goal>"]', 'Multi-stage pipeline DAG studio (--compose, --gates, --gui)'],
     ['--trade [subcmd]', 'Solana trading & backtest (wallet, scan, hub)'],
     ['--add-ai <target>', 'Wire AI into repo (--add-ai-tui, --add-ai-gui)'],
   ];
 
   const agentCommands = [
+    ['hhr-2 ["<goal>"]', 'Interactive DAG orchestrator cockpit (--gui, --blueprint)'],
+    ['flow ["<goal>"]', 'Compose/run workflow waves & export SVG/Mermaid (--gui)'],
     ['run "task"', 'Execute one headless task (--json, --provider)'],
     ['providers', 'List built-in & custom providers, auth & endpoints'],
     ['skills [--json]', 'Browse progressive SKILL.md plugins & dynamic tools'],
@@ -449,6 +457,52 @@ function setupShellUsage() {
   });
 }
 
+function hhr2Usage() {
+  return formatCommandUsage({
+    usage: 'hhr --hhr-2 ["<goal>"] [options]   |   hhr hhr-2 ["<goal>"] [options]',
+    description: 'Launch HHR-2 multi-agent DAG workflow orchestrator TUI, GTK4/WebKitGTK6 studio, or Mermaid/HTML exporter.',
+    options: [
+      ['--gui', 'Launch native GTK4/WebKitGTK6 HHR-2 Orchestrator Studio'],
+      ['--tui, --headless', 'Force interactive TUI cockpit or non-TTY snapshot frame'],
+      ['--blueprint <id>', 'Team blueprint or preset: auto, full-stack-team, bug-hunter-swarm, security-audit-team, overnight-prd-loop (--preset alias)'],
+      ['--concurrency <n>', 'Parallel workers per wave (--workers alias, 1-8, default: 2)'],
+      ['--live', 'Execute real agent turns/verify commands per DAG wave (default: SIM preview)'],
+      ['--cwd <dir>', 'Target workspace directory'],
+      ['--provider <id>', 'Provider override for --live agent steps'],
+      ['--model <id>', 'Model override for --live agent steps'],
+      ['--out <path>', 'Export standalone interactive HTML dashboard (default: ./hhr2-dashboard.html)'],
+      ['--mermaid', 'Print Mermaid flowchart LR DAG diagram and exit'],
+      ['--dry-run', 'Compile DAG waves, PageRank hotspots, and file locks without executing'],
+      ['--json', 'Run orchestration and emit structured JSON snapshot'],
+      ['--selftest', 'Verify HHR-2 HTML DOM hooks and DAG metrics cleanly'],
+      ['-h, --help', 'Show this help'],
+    ],
+  });
+}
+
+function flowUsage() {
+  return formatCommandUsage({
+    usage: 'hhr --flow ["<goal>"] [options]   |   hhr flow ["<goal>"] [options]',
+    description: 'Compose, visualize, and execute multi-stage AI workflow DAG pipelines with quality gates, TUI cockpit, and SVG/Mermaid GUI.',
+    options: [
+      ['--preset <id|auto>', 'Preset: auto, bugfix, feature, refactor, review, security-audit, perf-profile, ...'],
+      ['--compose <a,b>', 'Chain multiple workflow presets cleanly across wave boundaries (e.g. feature,review)'],
+      ['--steps-file <json>', 'Load custom workflow DAG steps from JSON file'],
+      ['--workers <n>', 'Parallel worker concurrency slots (1-8, default: 2)'],
+      ['--gates <list>', 'Comma-separated gate checks (files-exist,json-valid,no-conflict-markers)'],
+      ['--live', 'Execute DAG steps via headless AI turns'],
+      ['--dry-run', 'Run deterministic pipeline simulation cleanly'],
+      ['--tui', 'Interactive keyboard & SGR-mouse 3-panel TUI orchestrator'],
+      ['--snapshot', 'Print fixed-geometry TUI cockpit frame and exit'],
+      ['--gui', 'Launch interactive GTK4/WebKitGTK6 Flow DAG Visualizer'],
+      ['--export <file>', 'Export interactive HTML (.html), Mermaid (.mmd), or Markdown (.md) report'],
+      ['--mermaid', 'Print Mermaid flowchart LR and exit'],
+      ['--json', 'Emit structured DAG metrics, waves, steps, events & Mermaid JSON'],
+      ['-h, --help', 'Show this help'],
+    ],
+  });
+}
+
 module.exports = {
   detectColorDepth,
   makePalette,
@@ -458,6 +512,8 @@ module.exports = {
   crawlUsage,
   forgeUsage,
   swarmUsage,
+  hhr2Usage,
+  flowUsage,
   tradeUsage,
   addAiUsage,
   setupShellUsage,
