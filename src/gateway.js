@@ -948,7 +948,7 @@ function buildAnthropicBody({ model, providerId = 'anthropic', conversation, too
   return body;
 }
 
-function buildModelRequest({ model, provider = null, prompt, messages, tools, toolChoice = 'auto', thinkingLevel, omitReasoningEffort = false }) {
+function buildModelRequest({ model, provider = null, prompt, messages, tools, toolChoice = 'auto', thinkingLevel, omitReasoningEffort = false, useMaxCompletionTokens = false }) {
   const id = String(model || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
   const conversation = normalizeMessages(messages, prompt);
   try {
@@ -987,12 +987,16 @@ function buildModelRequest({ model, provider = null, prompt, messages, tools, to
       const estPromptTokens = Math.ceil(rawChars / 3.2);
       maxTokens = Math.max(256, Math.min(2048, 16000 - estPromptTokens));
     }
+    const wantsMaxCompletionTokens = Boolean(
+      useMaxCompletionTokens
+      || ((route.providerId || route.route) === 'openai' && /^(?:o1|o3|o4|gpt-5)\b/i.test(String(route.model || ''))),
+    );
     body = {
       model: route.model,
       messages: conversation,
       // Tool arguments often contain real code or patches; generous token headroom
       // avoids truncated JSON and lets reasoning models think deeply.
-      max_tokens: maxTokens,
+      ...(wantsMaxCompletionTokens ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
       stream: true,
     };
     if (!omitReasoningEffort && route.providerId !== 'dxn1kaggle' && effThink !== 'fast') {
@@ -1024,46 +1028,113 @@ function buildModelRequest({ model, provider = null, prompt, messages, tools, to
   };
 }
 
-// incrementally decodes a JSON string property from an incomplete tool arguments buffer
+function decodeJsonStringSlice(src, quoteOpenIndex) {
+  let out = '';
+  let i = quoteOpenIndex + 1;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '"') return { complete: true, value: out, endIndex: i };
+    if (ch === '\\') {
+      if (i + 1 >= src.length) return { complete: false, value: out, endIndex: src.length };
+      const esc = src[i + 1];
+      if (esc === 'n') out += '\n';
+      else if (esc === 'r') out += '\r';
+      else if (esc === 't') out += '\t';
+      else if (esc === '"' || esc === '\\' || esc === '/') out += esc;
+      else if (esc === 'b') out += '\b';
+      else if (esc === 'f') out += '\f';
+      else if (esc === 'u') {
+        if (i + 5 >= src.length) return { complete: false, value: out, endIndex: src.length };
+        const hex = src.slice(i + 2, i + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          const code = parseInt(hex, 16);
+          // Avoid leaving a dangling high surrogate if the low surrogate hasn't arrived yet.
+          if (code >= 0xD800 && code <= 0xDBFF && i + 6 >= src.length) {
+            return { complete: false, value: out, endIndex: src.length };
+          }
+          out += String.fromCharCode(code);
+          i += 6;
+          continue;
+        }
+        out += esc;
+      } else {
+        out += esc;
+      }
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return { complete: false, value: out, endIndex: src.length };
+}
+
+// Incrementally decodes a top-level JSON object string property from an
+// incomplete tool-arguments buffer without matching inside nested string values.
 function extractPartialJsonStringField(rawArgs, fieldNames) {
   const src = String(rawArgs || '');
-  const names = Array.isArray(fieldNames) ? fieldNames : [fieldNames];
-  for (const key of names) {
-    const keyRe = new RegExp(`"${key}"\\s*:\\s*"`, 'g');
-    const match = keyRe.exec(src);
-    if (!match) continue;
-    let out = '';
-    let i = match.index + match[0].length;
-    while (i < src.length) {
-      const ch = src[i];
-      if (ch === '"') return { found: true, complete: true, value: out };
-      if (ch === '\\') {
-        if (i + 1 >= src.length) return { found: true, complete: false, value: out };
-        const esc = src[i + 1];
-        if (esc === 'n') out += '\n';
-        else if (esc === 'r') out += '\r';
-        else if (esc === 't') out += '\t';
-        else if (esc === '"' || esc === '\\' || esc === '/') out += esc;
-        else if (esc === 'b') out += '\b';
-        else if (esc === 'f') out += '\f';
-        else if (esc === 'u' && i + 5 < src.length) {
-          const hex = src.slice(i + 2, i + 6);
-          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-            out += String.fromCharCode(parseInt(hex, 16));
-            i += 6;
-            continue;
-          }
-          out += esc;
-        } else {
-          out += esc;
-        }
-        i += 2;
-        continue;
-      }
-      out += ch;
+  const names = new Set((Array.isArray(fieldNames) ? fieldNames : [fieldNames]).map(String));
+  if (!src || !names.size) return { found: false, complete: false, value: '' };
+
+  let depth = 0;
+  let expectingKey = false;
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { i += 1; continue; }
+    if (ch === '{') {
+      depth += 1;
+      expectingKey = depth === 1;
       i += 1;
+      continue;
     }
-    return { found: true, complete: false, value: out };
+    if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      expectingKey = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      depth += 1;
+      expectingKey = false;
+      i += 1;
+      continue;
+    }
+    if (ch === ']') {
+      depth = Math.max(0, depth - 1);
+      expectingKey = false;
+      i += 1;
+      continue;
+    }
+    if (ch === ',' && depth === 1) {
+      expectingKey = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      const parsed = decodeJsonStringSlice(src, i);
+      if (depth === 1 && expectingKey && parsed.complete) {
+        let j = parsed.endIndex + 1;
+        while (j < src.length && /\s/.test(src[j])) j += 1;
+        if (src[j] === ':') {
+          j += 1;
+          while (j < src.length && /\s/.test(src[j])) j += 1;
+          if (names.has(parsed.value) && src[j] === '"') {
+            const val = decodeJsonStringSlice(src, j);
+            return { found: true, complete: val.complete, value: val.value };
+          }
+          expectingKey = false;
+          i = parsed.endIndex + 1;
+          continue;
+        }
+      }
+      if (!parsed.complete) break;
+      expectingKey = false;
+      i = parsed.endIndex + 1;
+      continue;
+    }
+    if (depth === 1) expectingKey = false;
+    i += 1;
   }
   return { found: false, complete: false, value: '' };
 }
@@ -1102,6 +1173,29 @@ function emitToolDeltaIfChanged(current, key, onToolDelta, deltaState) {
   } catch (_) {}
 }
 
+function mergeUsageSnapshot(prev, next) {
+  if (!next || typeof next !== 'object') return prev;
+  if (!prev || typeof prev !== 'object') return next;
+  const pick = (a, b) => (b != null ? b : a);
+  const merged = {
+    inputTokens: pick(prev.inputTokens, next.inputTokens),
+    outputTokens: pick(prev.outputTokens, next.outputTokens),
+    cacheReadTokens: pick(prev.cacheReadTokens, next.cacheReadTokens),
+    cacheWriteTokens: pick(prev.cacheWriteTokens, next.cacheWriteTokens),
+    reasoningTokens: pick(prev.reasoningTokens, next.reasoningTokens),
+    predictedTokens: pick(prev.predictedTokens, next.predictedTokens),
+    rejectedPredictedTokens: pick(prev.rejectedPredictedTokens, next.rejectedPredictedTokens),
+    predictionPercent: null,
+  };
+  if (merged.predictedTokens != null && merged.rejectedPredictedTokens != null) {
+    const total = merged.predictedTokens + merged.rejectedPredictedTokens;
+    merged.predictionPercent = total > 0 ? (merged.predictedTokens / total) * 100 : null;
+  } else {
+    merged.predictionPercent = pick(prev.predictionPercent, next.predictionPercent);
+  }
+  return merged;
+}
+
 async function sendModelRequest(request, model, onChunk, signal, onThinking, onToolDelta) {
   const controller = new AbortController();
   const providerLabel = request.label || 'Kilo Code'; // UPSTREAMS: per-route provider name for messages.
@@ -1111,6 +1205,7 @@ async function sendModelRequest(request, model, onChunk, signal, onThinking, onT
   let streamedText = '';
   let rawBody = '';
   let diagnostics = '';
+  let diagnosticsTail = '';
   let responseChars = 0;
   let reader = null;
   let streamDone = false;
@@ -1160,20 +1255,12 @@ async function sendModelRequest(request, model, onChunk, signal, onThinking, onT
     if (isAnthropic) {
       if (event.type === 'message_start' && event.message && event.message.usage) {
         const u = normalizeUsage(event.message.usage);
-        if (u) usage = u;
+        if (u) usage = mergeUsageSnapshot(usage, u);
         return;
       }
       if (event.type === 'message_delta' && event.usage) {
         const next = normalizeUsage(event.usage);
-        if (next) {
-          usage = usage
-            ? {
-                ...usage,
-                outputTokens: next.outputTokens != null ? next.outputTokens : usage.outputTokens,
-                inputTokens: next.inputTokens != null ? next.inputTokens : usage.inputTokens,
-              }
-            : next;
-        }
+        if (next) usage = mergeUsageSnapshot(usage, next);
         return;
       }
       if (event.type === 'content_block_start' && event.content_block && event.content_block.type === 'tool_use') {
@@ -1213,7 +1300,41 @@ async function sendModelRequest(request, model, onChunk, signal, onThinking, onT
       return;
     }
 
-    if (event.usage) usage = normalizeUsage(event.usage);
+    if (event.type === 'response.reasoning_summary_text.delta' && typeof event.delta === 'string') {
+      emitThinking(event.delta);
+      return;
+    }
+    if (event.type === 'response.output_item.added' && event.item && event.item.type === 'function_call') {
+      noteFirstOutput();
+      const idx = Number.isInteger(event.output_index) ? event.output_index : streamedToolCalls.size;
+      const key = String(event.item.id || idx);
+      streamedToolCalls.set(key, {
+        index: idx,
+        id: String(event.item.call_id || event.item.id || `call_${idx}`),
+        type: 'function',
+        function: {
+          name: String(event.item.name || ''),
+          arguments: typeof event.item.arguments === 'string' ? event.item.arguments : '',
+        },
+      });
+      return;
+    }
+    if (event.type === 'response.function_call_arguments.delta' && typeof event.delta === 'string') {
+      noteFirstOutput();
+      const key = String(event.item_id || event.output_index || Math.max(0, streamedToolCalls.size - 1));
+      const current = streamedToolCalls.get(key);
+      if (current) {
+        current.function.arguments += event.delta;
+        emitToolDeltaIfChanged(current, key, onToolDelta, toolDeltaState);
+      }
+      return;
+    }
+    if (event.type === 'response.completed' && event.response && event.response.usage) {
+      usage = mergeUsageSnapshot(usage, normalizeUsage(event.response.usage));
+      return;
+    }
+
+    if (event.usage && typeof event.usage === 'object') usage = mergeUsageSnapshot(usage, normalizeUsage(event.usage));
     const delta = event.choices && event.choices[0] && event.choices[0].delta;
     if (delta && typeof delta === 'object') {
       if (typeof delta.reasoning_content === 'string') emitThinking(delta.reasoning_content);
@@ -1326,10 +1447,12 @@ async function sendModelRequest(request, model, onChunk, signal, onThinking, onT
         if (/^\s*(?::|event:|data:|id:|retry:)/.test(chunk)) eventStream = true;
       }
       if (eventStream) {
-        // SSE is parsed incrementally; keep only a bounded head for error
-        // diagnostics instead of buffering the whole stream in memory.
+        // SSE is parsed incrementally; keep a bounded head + rolling tail for
+        // error diagnostics instead of buffering the whole stream in memory.
         if (diagnostics.length < STREAM_DIAGNOSTIC_CHARS) {
           diagnostics += chunk.slice(0, STREAM_DIAGNOSTIC_CHARS - diagnostics.length);
+        } else {
+          diagnosticsTail = (diagnosticsTail + chunk).slice(-STREAM_DIAGNOSTIC_CHARS);
         }
       } else {
         rawBody += chunk;
@@ -1396,8 +1519,10 @@ async function sendModelRequest(request, model, onChunk, signal, onThinking, onT
     let detail = '';
     if (parsed && parsed.error) detail = parsed.error.message || String(parsed.error);
     else if (parsed && typeof parsed.message === 'string') detail = parsed.message;
-    else if (isEventStream) detail = sseErrorDetail(diagnostics + rawBody);
-    else detail = String(rawBody || '').trim().slice(0, 800);
+    else if (isEventStream) {
+      const combinedSse = diagnosticsTail ? `${diagnostics}\n\n${diagnosticsTail}` : (diagnostics + rawBody);
+      detail = sseErrorDetail(combinedSse);
+    } else detail = String(rawBody || '').trim().slice(0, 800);
     return {
       ok: false,
       text: streamedText,
@@ -1526,19 +1651,23 @@ async function sendWithFailover({ model, provider = null, build, onChunk, onThin
         await sleepFailoverDelay(waitMs, signal);
         if (signal && signal.aborted) return canceledResult();
       }
+      let retryOpts = {};
       let result = await attemptChatCall({ model: candidate, build, onChunk, signal, onThinking, onToolDelta });
-      if (
-        result
-        && !result.ok
-        && !result.canceled
-        && !result.firstByte
-        && Number(result.status) === 400
-        && /\b(?:reasoning_effort|reasoning|thinking)\b/i.test(String(result.error || ''))
-      ) {
+      for (let compatTry = 0; compatTry < 2; compatTry += 1) {
+        if (!result || result.ok || result.canceled || result.firstByte || Number(result.status) !== 400) break;
+        const errText = String(result.error || '');
+        const wantsNoReason = !retryOpts.omitReasoningEffort && /\b(?:reasoning_effort|reasoning|thinking)\b/i.test(errText);
+        const wantsMaxComp = !retryOpts.useMaxCompletionTokens && /\bmax_tokens\b.*\bmax_completion_tokens\b|\bmax_completion_tokens\b/i.test(errText);
+        if (!wantsNoReason && !wantsMaxComp) break;
+        retryOpts = {
+          ...retryOpts,
+          ...(wantsNoReason ? { omitReasoningEffort: true } : {}),
+          ...(wantsMaxComp ? { useMaxCompletionTokens: true } : {}),
+        };
         result = await attemptChatCall({
           model: candidate,
           build,
-          buildOpts: { omitReasoningEffort: true },
+          buildOpts: retryOpts,
           onChunk,
           signal,
           onThinking,
@@ -1570,7 +1699,7 @@ async function maybeEnsureKaggle(selectedModel, provider, { onThinking, signal }
   });
 }
 
-async function ask({ prompt, messages, onChunk, model = DEFAULT_MODEL, provider = null, thinkingLevel, signal, onThinking, onFailover }) {
+async function ask({ prompt, messages, onChunk, model = DEFAULT_MODEL, provider = null, thinkingLevel, signal, onThinking, onToolDelta, onFailover }) {
   const selectedModel = String(model || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
   try {
     await maybeEnsureKaggle(selectedModel, provider, { onThinking, signal });
@@ -1587,6 +1716,7 @@ async function ask({ prompt, messages, onChunk, model = DEFAULT_MODEL, provider 
     messages,
     thinkingLevel,
     omitReasoningEffort: Boolean(opts && opts.omitReasoningEffort),
+    useMaxCompletionTokens: Boolean(opts && opts.useMaxCompletionTokens),
   });
   // Retry + failover (R4 gap): transient failures retry the same model with
   // backoff, then walk the candidate chain; onFailover (optional) reports each
@@ -1621,6 +1751,7 @@ async function askWithTools({ messages, tools, onChunk, model = DEFAULT_MODEL, p
     toolChoice,
     thinkingLevel,
     omitReasoningEffort: Boolean(opts && opts.omitReasoningEffort),
+    useMaxCompletionTokens: Boolean(opts && opts.useMaxCompletionTokens),
   });
   // Retry + failover (R4 gap): same policy as ask() above; the result mapping
   // below is unchanged from the single-attempt behavior.
@@ -1677,4 +1808,5 @@ module.exports = {
   getProvider,
   testProviderConnection,
   extractPartialJsonStringField,
+  sendWithFailover,
 };
