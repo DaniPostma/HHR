@@ -31,12 +31,15 @@ function toAbs(filePath) {
 }
 
 // Atomic write: temp file in the target directory (same filesystem), rename.
-function writeAtomic(targetPath, data) {
+function writeAtomic(targetPath, data, mode = null) {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, '.' + path.basename(targetPath) + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp');
   try {
-    fs.writeFileSync(tmp, data);
+    fs.writeFileSync(tmp, data, mode != null ? { mode } : undefined);
+    if (mode != null) {
+      try { fs.chmodSync(tmp, mode); } catch (_) {}
+    }
     fs.renameSync(tmp, targetPath);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch (_) { /* best effort */ }
@@ -115,11 +118,19 @@ function createTx(dataDir) {
     if (journal.ops.some((op) => op.path === abs)) fail('path already staged in ' + txId + ': ' + abs);
     let existed = false;
     let before = null;
+    let mode = null;
+    let stat = null;
     try {
-      before = fs.readFileSync(abs);
+      stat = fs.statSync(abs);
       existed = true;
-    } catch (_) {
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') fail('cannot inspect ' + abs + ': ' + (err && err.message ? err.message : err));
       existed = false; // creation op — nothing to back up
+    }
+    if (existed) {
+      if (!stat.isFile()) fail('cannot stage non-file target: ' + abs);
+      mode = stat.mode & 0o777;
+      before = fs.readFileSync(abs);
     }
     const op = {
       path: abs,
@@ -127,6 +138,7 @@ function createTx(dataDir) {
       after: null,
       backupPath: existed ? backupPathFor(txId, journal, abs) : null,
       created: !existed,
+      mode,
       stagedAt: Date.now(),
     };
     if (existed) writeAtomic(op.backupPath, before);
@@ -165,7 +177,7 @@ function createTx(dataDir) {
       try {
         if (op.nextPath && fs.existsSync(op.nextPath)) {
           const bytes = fs.readFileSync(op.nextPath);
-          writeAtomic(op.path, bytes);
+          writeAtomic(op.path, bytes, op.mode != null ? op.mode : null);
           op.after = sha256(bytes);
         } else {
           try {
@@ -203,7 +215,7 @@ function createTx(dataDir) {
             restored++;
           }
         } else if (op.backupPath && fs.existsSync(op.backupPath)) {
-          writeAtomic(op.path, fs.readFileSync(op.backupPath));
+          writeAtomic(op.path, fs.readFileSync(op.backupPath), op.mode != null ? op.mode : null);
           op.restored = true;
           restored++;
         } else {
@@ -234,7 +246,8 @@ function createTx(dataDir) {
     if (ids.length > 5000) {
       // Cap the store: drop the oldest quarter.
       ids.sort((a, b) => store.keys[a] - store.keys[b]);
-      for (let i = 0; i < ids.length / 4; i++) delete store.keys[ids[i]];
+      const dropCount = Math.floor(ids.length / 4);
+      for (let i = 0; i < dropCount; i++) delete store.keys[ids[i]];
     }
     writeAtomic(idempotencyFile, Buffer.from(JSON.stringify(store, null, 2) + '\n', 'utf8'));
     return false;
