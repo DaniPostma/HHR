@@ -39,12 +39,12 @@ const MAX_ERROR_BLOCK_CHARS = 1200;
 const MAX_ARGS_SUMMARY_CHARS = 80;
 const MAX_TRANSCRIPT_MESSAGES = 240;
 const RECENT_WINDOW = 8; // transcript entries that keep a larger allowance
-const MUTATING_TOOL_NAMES = new Set(['write_file', 'edit_file', 'apply_patch']);
+const MUTATING_TOOL_NAMES = new Set(['write_file', 'edit_file', 'apply_patch', 'apply_multi']);
 
 // A tool result whose content was written by the loop with one of these
 // prefixes did not succeed (agent.js writes them verbatim into the tool
 // message). Everything else counts as ok for stub purposes.
-const FAILED_RESULT_RE = /^(?:Tool failed:|Invalid arguments:|Denied:|Plan mode allows inspection tools only)/;
+const FAILED_RESULT_RE = /^(?:Tool failed:|Invalid arguments:|Denied:|Plan mode allows inspection tools only|hook denied:|Multi-file patch (?:rejected|failed)|Command timed out|Exit code: (?!0\b)\d+)/;
 
 // Verbatim error-line extraction via context.js (the A7 module contract).
 // Guarded require + local fallback keeps this file working standalone.
@@ -120,6 +120,14 @@ function argsSummaryFrom(call) {
       if (typeof obj[key] === 'string' && obj[key].trim()) {
         parts.push(`${key}=${obj[key].replace(/\s+/g, ' ').trim()}`);
         if (parts.length >= 2) break;
+      }
+    }
+    if (!parts.length && Array.isArray(obj.edits) && obj.edits.length) {
+      const firstPath = obj.edits.map((e) => e && e.path).find((p) => typeof p === 'string' && p.trim());
+      if (firstPath) {
+        parts.push(`edits=${firstPath}${obj.edits.length > 1 ? `(+${obj.edits.length - 1})` : ''}`);
+      } else {
+        parts.push(`edits=${obj.edits.length}`);
       }
     }
     summary = parts.join(' ');
@@ -234,23 +242,48 @@ function createCompactor(options) {
     const facts = { request: '', planState: '', changedFiles: [], errorLines: [] };
     const seenFiles = new Set();
     const seenErrors = new Set();
+    let fallbackRequest = '';
     for (const m of list) {
       if (!m) continue;
-      if (m.role === 'user' && !facts.request) facts.request = capText(toText(m.content), 2000);
-      if (m.role === 'user' && /(?:^|\n)\s*(?:Automatic replan:|Revised plan:)/.test(toText(m.content))) {
-        facts.planState = capText(toText(m.content), 800);
+      if (m.role === 'user') {
+        const msgText = toText(m.content);
+        if (!fallbackRequest) fallbackRequest = capText(msgText, 2000);
+        if (!facts.request && !m._hhrGuardNote && !/^(?:Automatic replan:|Revised plan:|HHR (?:Grounding|Guard|Workflow):)/.test(msgText.trimStart())) {
+          facts.request = capText(msgText, 2000);
+        }
+        if (/(?:^|\n)\s*(?:Automatic replan:|Revised plan:)/.test(msgText)) {
+          facts.planState = capText(msgText, 800);
+        }
       }
       if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
         for (const c of m.tool_calls) {
           const name = String((c && c.function && c.function.name) || '');
           if (!MUTATING_TOOL_NAMES.has(name)) continue;
           const raw = (c && c.function && c.function.arguments) || '';
-          const text = typeof raw === 'string' ? raw : JSON.stringify(raw || {});
           const paths = [];
-          const direct = text.match(/"(?:path|file)"\s*:\s*"([^"]+)"/);
-          if (direct) paths.push(direct[1]);
-          for (const patchMatch of text.match(/\*\*\* (?:Update|Add) File: (.+)/g) || []) {
-            const p = patchMatch.replace(/\*\*\* (?:Update|Add) File: /, '').trim();
+          let parsedObj = null;
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            parsedObj = raw;
+          } else if (typeof raw === 'string' && raw.trim()) {
+            try { parsedObj = JSON.parse(raw); } catch (_) {}
+          }
+          if (parsedObj && typeof parsedObj === 'object') {
+            if (typeof parsedObj.path === 'string' && parsedObj.path) paths.push(parsedObj.path);
+            if (typeof parsedObj.file === 'string' && parsedObj.file) paths.push(parsedObj.file);
+            if (Array.isArray(parsedObj.edits)) {
+              for (const ed of parsedObj.edits) {
+                if (ed && typeof ed.path === 'string' && ed.path) paths.push(ed.path);
+              }
+            }
+          }
+          const text = typeof raw === 'string' ? raw : JSON.stringify(raw || {});
+          if (!paths.length) {
+            for (const mPath of text.matchAll(/"(?:path|file)"\s*:\s*"([^"]+)"/g)) {
+              if (mPath[1]) paths.push(mPath[1]);
+            }
+          }
+          for (const patchMatch of text.match(/\*\*\* (?:Update|Add|Delete) File: (.+)/g) || []) {
+            const p = patchMatch.replace(/\*\*\* (?:Update|Add|Delete) File: /, '').trim();
             if (p) paths.push(p);
           }
           for (const p of paths) {
@@ -265,6 +298,7 @@ function createCompactor(options) {
         }
       }
     }
+    if (!facts.request) facts.request = fallbackRequest;
     facts.changedFiles = facts.changedFiles.slice(0, 30);
     return facts;
   }
