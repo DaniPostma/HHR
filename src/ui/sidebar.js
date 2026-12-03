@@ -330,7 +330,7 @@ function renderSidebar(width, options = {}) {
   const dirtyText = git && git.isRepo ? (git.dirty ? `${git.totalChanged} dirty` : 'clean') : glyphs.dash;
   const aheadBehind = git && git.isRepo && (git.ahead || git.behind) ? ` +${git.ahead || 0}/-${git.behind || 0}` : '';
   const cwdLabel = formatShortCwd(options.cwd || process.cwd());
-  const hhrVer = cleanText(options.hhrVersion || '3.5.3');
+  const hhrVer = cleanText(options.hhrVersion || '3.5.4');
   const memUsage = process.memoryUsage();
   const fmtMb = (bytes) => Math.round(bytes / (1024 * 1024)).toLocaleString('en-US');
   const rssMb = fmtMb(memUsage.rss);

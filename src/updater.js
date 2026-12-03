@@ -322,7 +322,7 @@ async function runCliUpdate(options = {}) {
       nextManifest = readJsonSafe(path.join(source.dir, 'manifest.json'));
       if (!nextManifest || !nextManifest.files) {
         const pkg = readJsonSafe(path.join(source.dir, 'package.json')) || {};
-        nextManifest = { version: pkg.version || '3.5.2', files: scanManagedHashes(source.dir) };
+        nextManifest = { version: pkg.version || '3.5.4', files: scanManagedHashes(source.dir) };
       } else {
         nextManifest = { ...nextManifest, files: { ...nextManifest.files, ...scanManagedHashes(source.dir) } };
       }
@@ -430,7 +430,7 @@ async function runCliUpdate(options = {}) {
   tracker.stepTo(100, 'Complete');
   tracker.finishLine();
 
-  const newVer = (readJsonSafe(path.join(installDir, 'package.json')) || {}).version || avail.nxtVer || '3.5.2';
+  const newVer = (readJsonSafe(path.join(installDir, 'package.json')) || {}).version || avail.nxtVer || '3.5.4';
   log(`✓ Updated hhr v${newVer} (${commitHash || 'remote'}): +${delta.added.length} added, ~${delta.updated.length} updated, -${delta.removed.length + pruned.length} removed.`);
   return { ok: true, version: newVer, commitHash, delta, prunedCount: pruned.length, fileCount: managedKeys.length };
 }

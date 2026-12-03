@@ -119,7 +119,7 @@ const std::string& sidebar_html() {
       </button>
     </div>
     <div class="sb-foot">
-      <span id="sbVer">hhr v3.5.2</span>
+      <span id="sbVer">hhr v3.5.4</span>
       <span id="sbMem">0 MB</span>
     </div>
   </aside>

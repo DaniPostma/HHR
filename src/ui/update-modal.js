@@ -229,7 +229,7 @@ function renderUpdateModalOverlay(termW, termH, bgRows = [], state = {}) {
   const badge = ` ${b.spark} UPDATE AVAILABLE `;
   const topLine = `${surfaceBg}${renderModalTopBorder(boxW, b, badge, (s) => `${amberBorder}${s}`, (t) => `${goldBold}${t}${resetAttr}`)}${reset}`;
 
-  const curVer = String(state.currentVersion || '3.5.3').replace(/^v/i, '');
+  const curVer = String(state.currentVersion || '3.5.4').replace(/^v/i, '');
   const nextVer = String(state.nextVersion || 'latest').replace(/^v/i, '');
   const commitTag = state.commitHash ? ` (${state.commitHash})` : '';
   const sep = ascii ? '|' : '·';
