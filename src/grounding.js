@@ -163,6 +163,17 @@ function createReadTracker() {
       const abs = norm(filePath);
       return readFiles.has(abs) || createdFiles.has(abs);
     },
+    isStale(filePath) {
+      if (!filePath) return false;
+      const abs = norm(filePath);
+      const rec = readFiles.get(abs);
+      if (!rec) return false;
+      try {
+        return fs.statSync(abs).mtimeMs !== rec.mtimeMs;
+      } catch (_) {
+        return true;
+      }
+    },
     // Returns { ok: true } or { ok: false, reason, hint }
     checkEditPrecondition(filePath) {
       const abs = norm(filePath);
@@ -217,24 +228,28 @@ function findClosestSnippet(fileContent, oldText, maxLines = 18) {
   const targetLines = String(oldText || '').split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (!fileLines.length || !targetLines.length) return null;
 
-  const anchor = targetLines[0];
   let bestStart = -1;
   let bestScore = 0;
+  const anchorCount = Math.min(3, targetLines.length);
+  const span = Math.min(targetLines.length, 6);
 
-  for (let i = 0; i < fileLines.length; i += 1) {
-    const headSim = lineSimilarity(fileLines[i], anchor);
-    if (headSim < 0.35) continue;
-    let total = headSim;
-    const span = Math.min(targetLines.length, 6);
-    for (let k = 1; k < span; k += 1) {
-      if (i + k < fileLines.length) {
-        total += lineSimilarity(fileLines[i + k], targetLines[k]);
+  for (let anchorOffset = 0; anchorOffset < anchorCount; anchorOffset += 1) {
+    const anchor = targetLines[anchorOffset];
+    for (let i = anchorOffset; i < fileLines.length; i += 1) {
+      const headSim = lineSimilarity(fileLines[i], anchor);
+      if (headSim < 0.35) continue;
+      const startIdx = i - anchorOffset;
+      let total = 0;
+      for (let k = 0; k < span; k += 1) {
+        if (startIdx + k >= 0 && startIdx + k < fileLines.length) {
+          total += lineSimilarity(fileLines[startIdx + k], targetLines[k]);
+        }
       }
-    }
-    const avg = total / span;
-    if (avg > bestScore) {
-      bestScore = avg;
-      bestStart = i;
+      const avg = total / span;
+      if (avg > bestScore) {
+        bestScore = avg;
+        bestStart = startIdx;
+      }
     }
   }
 
@@ -257,7 +272,23 @@ function findClosestSnippet(fileContent, oldText, maxLines = 18) {
 // Post-Response Claim Auditor
 // Catches phantom verification claims and nonexistent file path citations.
 // ----------------------------------------------------------------------------
-const TEST_PASS_CLAIM_RE = /\b(?:all\s+)?(?:tests?|checks?|specs?|lint(?:ing)?|typecheck|build)\s+(?:pass(?:ed|ing)?|succeeded|are\s+green|is\s+clean|ran\s+cleanly)\b/i;
+const TEST_PASS_CLAIM_RE = /\b(?:all\s+)?(?:tests?|checks?|specs?|lint(?:ing)?|typecheck|build)\s+(?:pass(?:ed|ing)?|succeeded|are\s+green|is\s+clean|ran\s+cleanly)\b/ig;
+const NEGATED_PASS_RE = /\b(?:no|not|never|none|zero|neither|nor|without|failed\s+to|didn't|did\s+not|don't|doesn't|haven't|hasn't)\s+$/i;
+
+function isWithinRoot(root, candidate) {
+  const rel = path.relative(root, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function hasPositiveTestPassClaim(text) {
+  TEST_PASS_CLAIM_RE.lastIndex = 0;
+  let match;
+  while ((match = TEST_PASS_CLAIM_RE.exec(text)) !== null) {
+    const prefix = text.slice(Math.max(0, match.index - 24), match.index);
+    if (!NEGATED_PASS_RE.test(prefix)) return true;
+  }
+  return false;
+}
 
 function auditResponseClaims({ answer = '', cwd = process.cwd(), verificationPerformed = false, verificationPassed = null, changedPaths = [] }) {
   const text = String(answer || '');
@@ -265,7 +296,7 @@ function auditResponseClaims({ answer = '', cwd = process.cwd(), verificationPer
   if (!text.trim()) return { ok: true, issues };
 
   // 1. Check phantom verification pass claims
-  if (TEST_PASS_CLAIM_RE.test(text)) {
+  if (hasPositiveTestPassClaim(text)) {
     if (verificationPassed === false) {
       issues.push('Response claims checks/tests passed, but verification actually FAILED.');
     } else if (!verificationPerformed && verificationPassed !== true) {
@@ -283,7 +314,7 @@ function auditResponseClaims({ answer = '', cwd = process.cwd(), verificationPer
     if (!rel || rel.startsWith('http') || rel.includes('://') || !rel.includes('/')) continue;
     if (/^(?:e\.g\.|foo\/|bar\/|path\/to\/)/i.test(rel)) continue;
     const candidate = path.resolve(root, rel);
-    if (!candidate.startsWith(root)) continue;
+    if (!isWithinRoot(root, candidate)) continue;
     if (!changedSet.has(candidate) && !fs.existsSync(candidate)) {
       missingFiles.add(rel);
     }
@@ -301,7 +332,7 @@ function auditResponseClaims({ answer = '', cwd = process.cwd(), verificationPer
   while ((claim = claimRe.exec(text)) !== null && guard < 20) {
     guard += 1;
     const abs = path.resolve(root, claim[2]);
-    if (!abs.startsWith(root)) continue;
+    if (!isWithinRoot(root, abs)) continue;
     const touched = changedSet.has(abs) || [...changedSet].some((p) => path.basename(p) === path.basename(abs) && p.endsWith(claim[2]));
     if (!touched) phantom.add(claim[2]);
   }
@@ -319,7 +350,7 @@ function auditResponseClaims({ answer = '', cwd = process.cwd(), verificationPer
     const rel = cite[1];
     if (rel.includes('://') || rel.startsWith('http')) continue;
     const abs = path.resolve(root, rel);
-    if (!abs.startsWith(root)) continue;
+    if (!isWithinRoot(root, abs)) continue;
     let size = 0;
     try { const st = fs.statSync(abs); if (!st.isFile()) continue; size = st.size; } catch (_) { continue; }
     if (size > 2 * 1024 * 1024) continue;
