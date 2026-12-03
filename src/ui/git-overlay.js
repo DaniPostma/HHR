@@ -6,10 +6,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { visibleWidth, clip } = require('../ansi');
-const { annotateDiffLines, formatDiffRow, langFromTitle } = require('./transcript');
+const { annotateDiffLines, formatDiffRow, langFromTitle, countDiffStats } = require('./transcript');
+const {
+  isNoColor,
+  isAsciiMode,
+  renderModalTopBorder,
+  formatScrolledInputValue,
+  createSurfaceRowFormatter,
+  computeScrollbarThumb,
+  renderDiffStatPill,
+} = require('./rich-widgets');
 
 function paint(open, close, text) {
-  if (process.env.NO_COLOR) return String(text == null ? '' : text);
+  if (isNoColor()) return String(text == null ? '' : text);
   return `${open}${String(text == null ? '' : text)}${close}`;
 }
 
@@ -112,19 +121,23 @@ function renderGitOverlay(termW, termH, state = {}) {
   const h = Math.max(16, Math.floor(Number(termH) || 24));
   const boxW = Math.min(92, Math.max(48, w - 6));
   const inner = boxW - 4;
-  const ascii = process.env.HHR_ASCII === '1';
+  const ascii = isAsciiMode();
+  const noColor = isNoColor();
   const b = ascii
     ? { tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|' }
     : { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│' };
 
-  const bgWrap = (txt) => (process.env.NO_COLOR ? txt : `\x1b[48;5;235m${txt}\x1b[49m`);
   const border = (s) => paint('\x1b[38;5;141m', '\x1b[39m', s);
-  const fillRow = (content, rowBg = null) => {
-    const body = visibleWidth(content) > inner ? clip(content, inner) : `${content}${' '.repeat(Math.max(0, inner - visibleWidth(content)))}`;
-    if (rowBg && !process.env.NO_COLOR) return `${border(b.v)} ${rowBg}${body}\x1b[39;48;5;235m ${border(b.v)}`;
-    return bgWrap(`${border(b.v)} ${body} ${border(b.v)}`);
-  };
+  const { wrapBg: bgWrap, fillRow } = createSurfaceRowFormatter({
+    inner,
+    borderChar: b.v,
+    borderPaint: border,
+    surfaceBg: '\x1b[48;5;235m',
+    noColor,
+  });
 
+  const sep = ascii ? '|' : '·';
+  const chev = ascii ? '> ' : '› ';
   const mode = state.mode || 'files';
   const branch = String(state.branch || 'HEAD');
   const items = Array.isArray(state.items) ? state.items : [];
@@ -133,62 +146,83 @@ function renderGitOverlay(termW, termH, state = {}) {
     ? (branches.length ? Math.max(0, Math.min(branches.length - 1, Number(state.branchSel) || 0)) : 0)
     : (items.length ? Math.max(0, Math.min(items.length - 1, Number(state.selection) || 0)) : 0);
 
-  const title = ` Git · ${branch} (${items.length} change${items.length === 1 ? '' : 's'}) `;
-  const topDashes = Math.max(1, boxW - 2 - visibleWidth(title));
+  const title = ` Git ${sep} ${branch} (${items.length} change${items.length === 1 ? '' : 's'}) `;
   const lines = [
-    bgWrap(border(`${b.tl}${b.h}`) + paint('\x1b[1;38;5;255m', '\x1b[22;39m', clip(title, boxW - 4)) + border(`${b.h.repeat(Math.max(0, topDashes - 1))}${b.tr}`)),
+    bgWrap(renderModalTopBorder(boxW, b, title, border, (t) => paint('\x1b[1;38;5;255m', '\x1b[22;39m', t))),
   ];
   const rowOffsets = [];
 
+  const thumbChar = ascii ? '#' : '┃';
   if (!state.isRepo) {
     lines.push(fillRow(paint('\x1b[2m', '\x1b[22m', 'Not inside a Git repository.')));
   } else if (mode === 'branch') {
-    lines.push(fillRow(paint('\x1b[38;5;209m', '\x1b[39m', 'Switch branch (Enter checkout · Esc back):')));
-    const slice = branches.slice(0, Math.max(4, h - 10));
+    const brCap = Math.max(4, h - 10);
+    const startB = branches.length > brCap
+      ? Math.min(Math.max(0, sel - Math.floor(brCap / 2)), branches.length - brCap)
+      : 0;
+    const slice = branches.slice(startB, startB + brCap);
+    const sbB = computeScrollbarThumb(branches.length, slice.length, startB, slice.length);
+    const brRange = branches.length > brCap ? ` (${startB + 1}-${startB + slice.length}/${branches.length})` : '';
+    lines.push(fillRow(paint('\x1b[38;5;209m', '\x1b[39m', `Switch branch${brRange} (Enter checkout ${sep} Esc back):`)));
     for (let i = 0; i < slice.length; i += 1) {
+      const idx = startB + i;
       const br = slice[i];
-      const mark = br === branch ? '● ' : '  ';
-      const prefix = i === sel ? '› ' : '  ';
-      rowOffsets.push({ kind: 'branch', index: i, rowOffset: lines.length });
-      lines.push(fillRow(paint(i === sel ? '\x1b[1;38;5;255m' : '\x1b[38;5;252m', '\x1b[22;39m', `${prefix}${mark}${br}`), i === sel ? '\x1b[48;5;238m' : null));
+      const mark = br === branch ? (ascii ? '* ' : '● ') : '  ';
+      const prefix = idx === sel ? chev : '  ';
+      const inThumb = sbB.scrollable && i >= sbB.thumbStart && i < sbB.thumbStart + sbB.thumbSize;
+      rowOffsets.push({ kind: 'branch', index: idx, rowOffset: lines.length });
+      lines.push(fillRow(paint(idx === sel ? '\x1b[1;38;5;255m' : '\x1b[38;5;252m', '\x1b[22;39m', `${prefix}${mark}${br}`), idx === sel ? '\x1b[48;5;238m' : null, inThumb ? thumbChar : null));
     }
   } else {
     const fileCap = Math.max(3, Math.min(6, items.length || 1));
     if (!items.length) {
-      lines.push(fillRow(paint('\x1b[38;5;114m', '\x1b[39m', '✓ Working tree clean')));
+      lines.push(fillRow(paint('\x1b[38;5;114m', '\x1b[39m', `${ascii ? '+' : '✓'} Working tree clean`)));
     } else {
       const startF = items.length > fileCap ? Math.min(Math.max(0, sel - Math.floor(fileCap / 2)), items.length - fileCap) : 0;
-      for (let i = startF; i < Math.min(items.length, startF + fileCap); i += 1) {
+      const endF = Math.min(items.length, startF + fileCap);
+      const sbF = computeScrollbarThumb(items.length, endF - startF, startF, endF - startF);
+      for (let i = startF; i < endF; i += 1) {
         const it = items[i];
-        const tag = it.staged && !it.unstaged ? paint('\x1b[38;5;114m', '\x1b[39m', '✓ staged')
-          : it.staged ? paint('\x1b[38;5;221m', '\x1b[39m', '◐ partial')
+        const tag = it.staged && !it.unstaged ? paint('\x1b[38;5;114m', '\x1b[39m', `${ascii ? '+' : '✓'} staged`)
+          : it.staged ? paint('\x1b[38;5;221m', '\x1b[39m', `${ascii ? '~' : '◐'} partial`)
             : it.untracked ? paint('\x1b[38;5;75m', '\x1b[39m', '? untracked')
-              : paint('\x1b[38;5;209m', '\x1b[39m', '● modified');
-        const label = `${i === sel ? '› ' : '  '}${clip(it.path, Math.max(12, inner - 16))}`;
+              : paint('\x1b[38;5;209m', '\x1b[39m', `${ascii ? '*' : '●'} modified`);
+        const label = `${i === sel ? chev : '  '}${clip(it.path, Math.max(12, inner - 16))}`;
         const gap = ' '.repeat(Math.max(1, inner - visibleWidth(label) - visibleWidth(tag)));
+        const rowRel = i - startF;
+        const inThumb = sbF.scrollable && rowRel >= sbF.thumbStart && rowRel < sbF.thumbStart + sbF.thumbSize;
         rowOffsets.push({ kind: 'file', index: i, rowOffset: lines.length });
-        lines.push(fillRow(paint(i === sel ? '\x1b[1;38;5;255m' : '\x1b[38;5;252m', '\x1b[22;39m', label) + gap + tag, i === sel ? '\x1b[48;5;238m' : null));
+        lines.push(fillRow(paint(i === sel ? '\x1b[1;38;5;255m' : '\x1b[38;5;252m', '\x1b[22;39m', label) + gap + tag, i === sel ? '\x1b[48;5;238m' : null, inThumb ? thumbChar : null));
       }
       const curItem = items[sel];
-      const diffRows = annotateDiffLines(Array.isArray(state.diffLines) ? state.diffLines : []).filter((d) => d.kind !== 'meta');
+      const rawDiff = Array.isArray(state.diffLines) ? state.diffLines : [];
+      const diffRows = annotateDiffLines(rawDiff).filter((d) => d.kind !== 'meta');
+      const dStats = countDiffStats(rawDiff);
+      const statPill = (dStats.added + dStats.removed) > 0 ? ` ${renderDiffStatPill(dStats.added, dStats.removed, 5)} ` : '';
       const diffBudget = Math.max(3, Math.min(7, h - lines.length - 7));
-      lines.push(fillRow(paint('\x1b[38;5;240m', '\x1b[39m', `── ${clip(curItem ? curItem.path : 'Diff', Math.max(8, inner - 4))} `.padEnd(inner, ascii ? '-' : '─'))));
+      const divBudget = Math.max(8, inner - 5 - visibleWidth(statPill));
+      const divLabel = `${b.h}${b.h} ${clip(curItem ? curItem.path : 'Diff', divBudget)} `;
+      const trailDashes = Math.max(0, inner - visibleWidth(divLabel) - visibleWidth(statPill));
+      const divRow = paint('\x1b[38;5;240m', '\x1b[39m', divLabel) + statPill + paint('\x1b[38;5;240m', '\x1b[39m', b.h.repeat(trailDashes));
+      lines.push(fillRow(divRow));
       const lang = langFromTitle(curItem ? curItem.path : '');
       for (const dr of diffRows.slice(0, diffBudget)) {
         lines.push(fillRow(formatDiffRow(dr, inner, lang)));
       }
     }
     if (mode === 'commit') {
-      lines.push(fillRow(`${paint('\x1b[38;5;209m', '\x1b[39m', 'Commit msg: ')}${paint('\x1b[38;5;255m', '\x1b[39m', state.commitMsg || '')}${paint('\x1b[7m', '\x1b[27m', ' ')}`));
+      const shownMsg = formatScrolledInputValue(state.commitMsg || '', Math.max(4, inner - 13));
+      lines.push(fillRow(`${paint('\x1b[38;5;209m', '\x1b[39m', 'Commit msg: ')}${paint('\x1b[38;5;255m', '\x1b[39m', shownMsg)}${paint('\x1b[7m', '\x1b[27m', ' ')}`));
     }
   }
 
   if (state.notice) lines.push(fillRow(paint('\x1b[38;5;221m', '\x1b[39m', clip(state.notice, inner))));
+  const arrows = ascii ? '^/v' : '↑/↓';
   const foot = mode === 'commit'
-    ? 'Enter commit · Esc back'
+    ? `Enter commit ${sep} Esc back`
     : mode === 'branch'
-      ? '↑/↓ choose · Enter checkout · Esc back'
-      : 'Space stage/unstage · c commit · b branch · ↑/↓/Click · Esc close';
+      ? `${arrows} choose ${sep} Enter checkout ${sep} Esc back`
+      : `Space stage/unstage ${sep} c commit ${sep} b branch ${sep} ${arrows}/Click ${sep} Esc close`;
   lines.push(fillRow(paint('\x1b[2m', '\x1b[22m', foot)));
   lines.push(bgWrap(border(`${b.bl}${b.h.repeat(Math.max(1, boxW - 2))}${b.br}`)));
 
