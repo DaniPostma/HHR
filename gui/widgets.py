@@ -109,21 +109,23 @@ class ThinkingAccordion(tk.Frame):
 
 
 class CodeBlockCard(tk.Frame):
-    """Dark code block with language label and one-click Copy button."""
+    """Dark code block with language/line badge, horizontal scroll for wide lines, and Copy button."""
 
     def __init__(self, parent: tk.Misc, lang: str, code: str, fonts: dict[str, str]) -> None:
         super().__init__(parent, bg=THEME["code_bg"], highlightbackground=THEME["border"], highlightthickness=1)
         self.code = code
+        lines = code.splitlines() or [""]
+        max_line_len = max((len(l) for l in lines), default=0)
 
         hdr = tk.Frame(self, bg=THEME["code_hdr"], padx=10, pady=4)
         hdr.pack(fill=tk.X)
-        tk.Label(hdr, text=lang or "code", bg=THEME["code_hdr"], fg=THEME["muted"], font=(fonts["mono"], 8, "bold")).pack(side=tk.LEFT)
+        meta = f"{lang or 'code'} · {len(lines)} line{'s' if len(lines) != 1 else ''}"
+        tk.Label(hdr, text=meta, bg=THEME["code_hdr"], fg=THEME["muted"], font=(fonts["mono"], 8, "bold")).pack(side=tk.LEFT)
 
         self.copy_btn = tk.Label(hdr, text="Copy", bg=THEME["code_hdr"], fg=THEME["fg_soft"], font=(fonts["ui"], 8), cursor="hand2", padx=6)
         self.copy_btn.pack(side=tk.RIGHT)
         self.copy_btn.bind("<Button-1>", self._copy)
 
-        lines = code.splitlines() or [""]
         text_w = tk.Text(
             self,
             wrap=tk.NONE,
@@ -139,6 +141,21 @@ class CodeBlockCard(tk.Frame):
         text_w.insert("1.0", code)
         text_w.configure(state=tk.DISABLED)
         text_w.pack(fill=tk.X)
+
+        if max_line_len > 64:
+            xbar = tk.Scrollbar(
+                self,
+                orient=tk.HORIZONTAL,
+                command=text_w.xview,
+                bg=THEME["code_hdr"],
+                troughcolor=THEME["code_bg"],
+                activebackground=THEME["accent"],
+                bd=0,
+                highlightthickness=0,
+                width=8,
+            )
+            text_w.configure(xscrollcommand=xbar.set)
+            xbar.pack(fill=tk.X)
 
     def _copy(self, _e=None) -> None:
         try:
@@ -299,8 +316,22 @@ class AssistantTurnCard(tk.Frame):
             state=tk.DISABLED,
         )
         w.tag_configure("h", foreground=THEME["fg"], font=(self.fonts["ui"], 11, "bold"), spacing1=8, spacing3=4)
+        w.tag_configure("h1", foreground=THEME["fg"], font=(self.fonts["ui"], 13, "bold"), spacing1=10, spacing3=4)
+        w.tag_configure("h2", foreground=THEME["fg"], font=(self.fonts["ui"], 11, "bold"), spacing1=8, spacing3=4)
         w.tag_configure("bold", foreground=THEME["fg"], font=(self.fonts["ui"], 10, "bold"))
+        w.tag_configure("italic", foreground=THEME["fg_soft"], font=(self.fonts["ui"], 10, "italic"))
+        w.tag_configure("strike", foreground=THEME["muted"], overstrike=1)
+        w.tag_configure("link", foreground="#60a5fa", underline=1)
         w.tag_configure("code", foreground="#93c5fd", background="#1c2030", font=(self.fonts["mono"], 9))
+        w.tag_configure("quote", foreground="#94a3b8", lmargin1=14, lmargin2=14)
+        w.tag_configure("callout_note", foreground="#60a5fa", font=(self.fonts["ui"], 10, "bold"))
+        w.tag_configure("callout_tip", foreground="#4ade80", font=(self.fonts["ui"], 10, "bold"))
+        w.tag_configure("callout_warn", foreground="#fbbf24", font=(self.fonts["ui"], 10, "bold"))
+        w.tag_configure("callout_bad", foreground="#f87171", font=(self.fonts["ui"], 10, "bold"))
+        w.tag_configure("check_done", foreground="#4ade80", font=(self.fonts["mono"], 9, "bold"), lmargin1=8, lmargin2=20)
+        w.tag_configure("check_todo", foreground=THEME["muted"], font=(self.fonts["mono"], 9), lmargin1=8, lmargin2=20)
+        w.tag_configure("bullet", foreground=THEME["fg_soft"], lmargin1=8, lmargin2=20)
+        w.tag_configure("hr", foreground=THEME["border"])
         return w
 
     def _ensure_think_card(self) -> ThinkingAccordion:
@@ -379,21 +410,77 @@ class AssistantTurnCard(tk.Frame):
         if callable(self.on_layout_change):
             self.on_layout_change()
 
+    _INLINE_RE = re.compile(r"(\*\*[^*\n]+\*\*|`[^`\n]+`|~~[^~\n]+~~|\*[^*\n]+\*|\[[^\]\n]+\]\(https?://[^\s)]+\))")
+
+    def _insert_inline_prose(self, tw: tk.Text, text: str, base_tag: str | None = None) -> None:
+        base_tags = (base_tag,) if base_tag else ()
+        for tok in self._INLINE_RE.split(text):
+            if not tok:
+                continue
+            if tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
+                tw.insert(tk.END, tok[2:-2], ("bold",) + base_tags)
+            elif tok.startswith("`") and tok.endswith("`") and len(tok) > 2:
+                tw.insert(tk.END, f" {tok[1:-1]} ", ("code",) + base_tags)
+            elif tok.startswith("~~") and tok.endswith("~~") and len(tok) > 4:
+                tw.insert(tk.END, tok[2:-2], ("strike",) + base_tags)
+            elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
+                tw.insert(tk.END, tok[1:-1], ("italic",) + base_tags)
+            elif tok.startswith("[") and tok.endswith(")"):
+                m = re.match(r"^\[([^\]\n]+)\]\((https?://[^\s)]+)\)$", tok)
+                if m:
+                    tw.insert(tk.END, m.group(1), ("link",) + base_tags)
+                    tw.insert(tk.END, f" ({m.group(2)})", base_tags)
+                else:
+                    tw.insert(tk.END, tok, base_tags)
+            else:
+                tw.insert(tk.END, tok, base_tags)
+
     def _insert_formatted_prose(self, tw: tk.Text, prose: str) -> None:
         tw.configure(state=tk.NORMAL)
+        callout_map = {
+            "NOTE": ("ℹ NOTE", "callout_note"),
+            "TIP": ("✦ TIP", "callout_tip"),
+            "IMPORTANT": ("◆ IMPORTANT", "callout_note"),
+            "WARNING": ("▲ WARNING", "callout_warn"),
+            "CAUTION": ("✖ CAUTION", "callout_bad"),
+        }
         for lidx, line in enumerate(prose.splitlines()):
             if lidx > 0:
                 tw.insert(tk.END, "\n")
-            if re.match(r"^#{1,3}\s+", line):
-                tw.insert(tk.END, re.sub(r"^#{1,3}\s+", "", line), "h")
+            if re.match(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$", line):
+                tw.insert(tk.END, "─" * 32, "hr")
                 continue
-            for tok in re.split(r"(\*\*[^*]+\*\*|`[^`]+`)", line):
-                if tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
-                    tw.insert(tk.END, tok[2:-2], "bold")
-                elif tok.startswith("`") and tok.endswith("`") and len(tok) > 2:
-                    tw.insert(tk.END, f" {tok[1:-1]} ", "code")
-                else:
-                    tw.insert(tk.END, tok)
+            hm = re.match(r"^(#{1,6})\s+(.*)$", line)
+            if hm:
+                lvl = len(hm.group(1))
+                tag = "h1" if lvl == 1 else "h2" if lvl == 2 else "h"
+                self._insert_inline_prose(tw, hm.group(2), tag)
+                continue
+            cm = re.match(r"^\s*>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$", line, re.I)
+            if cm:
+                label, ctag = callout_map[cm.group(1).upper()]
+                tw.insert(tk.END, f"▎ {label}", ctag)
+                if cm.group(2).strip():
+                    tw.insert(tk.END, " · ", "quote")
+                    self._insert_inline_prose(tw, cm.group(2).strip(), "quote")
+                continue
+            qm = re.match(r"^\s*>\s?(.*)$", line)
+            if qm:
+                tw.insert(tk.END, "▎ ", "quote")
+                self._insert_inline_prose(tw, qm.group(1), "quote")
+                continue
+            tm = re.match(r"^(\s*)[-*]\s+\[([ xX])\]\s+(.*)$", line)
+            if tm:
+                done = tm.group(2).lower() == "x"
+                tw.insert(tk.END, f"{tm.group(1)}{'✓' if done else '○'} ", "check_done" if done else "check_todo")
+                self._insert_inline_prose(tw, tm.group(3), "strike" if done else "bullet")
+                continue
+            bm = re.match(r"^(\s*)[-*]\s+(.*)$", line)
+            if bm:
+                tw.insert(tk.END, f"{bm.group(1)}• ", "bullet")
+                self._insert_inline_prose(tw, bm.group(2), "bullet")
+                continue
+            self._insert_inline_prose(tw, line)
 
     def _fit_prose(self, tw: tk.Text) -> None:
         tw.update_idletasks()

@@ -41,8 +41,15 @@ class HhrDesktopApp:
         self.is_running = False
         self.sidebar_open = not compact
         self.session_seq = 0
+        pkg_version = "3.5.3"
+        try:
+            pkg_json = json.loads((repo_root / "package.json").read_text(encoding="utf-8"))
+            if isinstance(pkg_json, dict) and pkg_json.get("version"):
+                pkg_version = str(pkg_json["version"])
+        except Exception:
+            pass
         self.state: dict = {
-            "version": "3.5.2",
+            "version": pkg_version,
             "model": model or "kilo-auto/free",
             "mode": "build",
             "thinkingLevel": thinking or "hyper",
