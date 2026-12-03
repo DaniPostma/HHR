@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/panels/FindUsagesPanel.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -64,12 +65,16 @@ std::size_t FindUsagesPanel::search_directory(const std::string& root_dir,
 std::string FindUsagesPanel::render_html() const {
   std::ostringstream oss;
   oss << "<div class=\"island panel-find\" style=\"padding:10px;\">"
-      << "<div style=\"font-size:11px;font-weight:600;color:#94A3B8;margin-bottom:8px;\">FIND USAGES: "
-      << query_ << " (" << matches_.size() << " hits)</div>";
+      << "<div style=\"font-size:11px;font-weight:600;color:#94A3B8;margin-bottom:8px;\">FIND USAGES: ";
+  append_escaped_html(oss, query_);
+  oss << " (" << matches_.size() << " hits)</div>";
   for (const auto& m : matches_) {
     oss << "<div style=\"font-size:12px;color:#F0F3F7;padding:2px 4px;\">"
-        << "<span style=\"color:#3B82F6;\">" << m.file_path << ":" << m.line << "</span> "
-        << m.preview << "</div>";
+        << "<span style=\"color:#3B82F6;\">";
+    append_escaped_html(oss, m.file_path);
+    oss << ":" << m.line << "</span> ";
+    append_escaped_html(oss, m.preview);
+    oss << "</div>";
   }
   oss << "</div>";
   return oss.str();

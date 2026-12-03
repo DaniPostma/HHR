@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/panels/BookmarksPanel.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -26,8 +27,14 @@ std::string BookmarksPanel::render_html() const {
       << "<div style=\"font-size:11px;font-weight:600;color:#94A3B8;margin-bottom:8px;\">BOOKMARKS ("
       << entries_.size() << ")</div>";
   for (const auto& b : entries_) {
-    oss << "<div style=\"font-size:12px;color:#F0F3F7;padding:3px 4px;\">"
-        << b.file_path << ":" << b.line << (b.note.empty() ? "" : " — " + b.note) << "</div>";
+    oss << "<div style=\"font-size:12px;color:#F0F3F7;padding:3px 4px;\">";
+    append_escaped_html(oss, b.file_path);
+    oss << ":" << b.line;
+    if (!b.note.empty()) {
+      oss << " — ";
+      append_escaped_html(oss, b.note);
+    }
+    oss << "</div>";
   }
   oss << "</div>";
   return oss.str();

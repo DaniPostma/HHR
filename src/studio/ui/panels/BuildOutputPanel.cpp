@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/panels/BuildOutputPanel.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <sstream>
 
@@ -35,8 +36,9 @@ std::string BuildOutputPanel::render_html() const {
       << (last_succeeded_ ? "#10B981" : "#EF4444") << ";margin-bottom:8px;\">BUILD OUTPUT ("
       << (last_succeeded_ ? "PASSED" : "FAILED") << ")</div>";
   for (const auto& ln : lines_) {
-    oss << "<div style=\"font-family:'JetBrains Mono',monospace;font-size:12px;color:#F0F3F7;\">"
-        << ln << "</div>";
+    oss << "<div style=\"font-family:'JetBrains Mono',monospace;font-size:12px;color:#F0F3F7;\">";
+    append_escaped_html(oss, ln);
+    oss << "</div>";
   }
   oss << "</div>";
   return oss.str();

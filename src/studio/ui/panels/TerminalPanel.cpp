@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/panels/TerminalPanel.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <sstream>
 
@@ -61,8 +62,11 @@ std::string TerminalPanel::render_html() const {
       << "<div style=\"font-size:11px;font-weight:600;color:#94A3B8;margin-bottom:6px;\">TERMINAL ("
       << tabs_.size() << " sessions)</div>"
       << "<pre style=\"background:#07080A;padding:8px;border-radius:6px;font-family:'JetBrains Mono',monospace;"
-      << "font-size:12px;color:#F0F3F7;margin:0;\">"
-      << (tabs_.empty() ? "" : tab_text(active_index_)) << "</pre></div>";
+      << "font-size:12px;color:#F0F3F7;margin:0;\">";
+  if (!tabs_.empty()) {
+    append_escaped_html(oss, tab_text(active_index_));
+  }
+  oss << "</pre></div>";
   return oss.str();
 }
 

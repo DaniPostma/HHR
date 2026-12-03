@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/panels/StructureOutlinePanel.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <sstream>
 
@@ -17,8 +18,11 @@ std::string StructureOutlinePanel::render_html() const {
       << symbols_.size() << ")</div>";
   for (const auto& s : symbols_) {
     oss << "<div data-line=\"" << s.line << "\" style=\"font-size:12px;color:#F0F3F7;padding:3px 4px;\">"
-        << "<span style=\"color:#38BDF8;\">[" << s.kind << "]</span> " << s.name
-        << " <span style=\"color:#5A6577;\">:" << s.line << "</span></div>";
+        << "<span style=\"color:#38BDF8;\">[";
+    append_escaped_html(oss, s.kind);
+    oss << "]</span> ";
+    append_escaped_html(oss, s.name);
+    oss << " <span style=\"color:#5A6577;\">:" << s.line << "</span></div>";
   }
   oss << "</div>";
   return oss.str();

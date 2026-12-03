@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/panels/ProblemsPanel.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <sstream>
 
@@ -44,8 +45,13 @@ std::string ProblemsPanel::render_html() const {
   for (const auto& p : items_) {
     const char* color = p.severity == "error" ? "#EF4444" : p.severity == "warning" ? "#F59E0B" : "#38BDF8";
     oss << "<div style=\"font-size:12px;color:#F0F3F7;padding:3px 4px;\">"
-        << "<span style=\"color:" << color << ";\">[" << p.severity << "]</span> "
-        << p.file << ":" << p.line << ":" << p.column << " — " << p.message << "</div>";
+        << "<span style=\"color:" << color << ";\">[";
+    append_escaped_html(oss, p.severity);
+    oss << "]</span> ";
+    append_escaped_html(oss, p.file);
+    oss << ":" << p.line << ":" << p.column << " — ";
+    append_escaped_html(oss, p.message);
+    oss << "</div>";
   }
   oss << "</div>";
   return oss.str();

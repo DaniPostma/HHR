@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/panels/ProjectTreePanel.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 #include "hhr/studio/theme/IconAtlas.hpp"
 
 #include <algorithm>
@@ -92,9 +93,13 @@ std::string ProjectTreePanel::render_html() const {
   oss << "<div class=\"island panel-project\" style=\"height:100%;overflow-y:auto;padding:8px;\">"
       << "<div style=\"font-size:11px;font-weight:600;color:#94A3B8;padding:4px 6px 8px;\">PROJECT</div>";
   for (const auto& n : vis) {
-    oss << "<div class=\"tree-row\" data-path=\"" << n.full_path << "\" style=\"padding:3px 6px;"
+    oss << "<div class=\"tree-row\" data-path=\"";
+    append_escaped_html(oss, n.full_path);
+    oss << "\" style=\"padding:3px 6px;"
         << "padding-left:" << (8 + n.depth * 14) << "px;font-size:12px;color:#F0F3F7;\">"
-        << (n.is_dir ? (n.expanded ? "▾ " : "▸ ") : "  ") << n.name << "</div>";
+        << (n.is_dir ? (n.expanded ? "▾ " : "▸ ") : "  ");
+    append_escaped_html(oss, n.name);
+    oss << "</div>";
   }
   oss << "</div>";
   return oss.str();
