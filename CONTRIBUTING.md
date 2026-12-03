@@ -42,4 +42,7 @@ ctest --test-dir build --output-on-failure
 - Keep changes scoped to one feature or fix per PR.
 - Add or update tests in `tests/` (or `tests/studio/` for C++ changes) when changing behavior.
 - Ensure all CI checks (`lint:all`, `test`, `selfcheck:all`, and `hhr-studio` build/ctest) pass.
+- Update relevant guides in [`docs/`](./docs/README.md) when adding CLI flags, slash commands, tools, or subsystems, and keep documented names/paths grounded in verified files.
 - Do not commit generated build artifacts (`build/`) or local secrets.
+
+See [`SECURITY.md`](./SECURITY.md) for reporting security vulnerabilities privately.
