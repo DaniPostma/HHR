@@ -2,7 +2,8 @@
 
 // Interactive Workflow Control Center & structured workflow presets (/workflow).
 // Pure renderer + preset helpers — no timers, no stdout writes, no direct I/O.
-const { fit, clip, stripTerminalControls, visibleWidth } = require('../ansi');
+const { fit, clip, stripAnsi, stripTerminalControls, visibleWidth } = require('../ansi');
+const { isNoColor, isAsciiMode, clipPreserveSurface } = require('./rich-widgets');
 
 let theme = null;
 try { theme = require('../theme'); } catch (_) { theme = null; }
@@ -14,20 +15,27 @@ let checkpointMgr = null;
 try { checkpointMgr = require('../workflows/checkpoint-manager'); } catch (_) { checkpointMgr = null; }
 
 const colors = (theme && theme.colors) || {};
+function wrapPainter(fn) {
+  return (t) => {
+    const s = String(t == null ? '' : t);
+    if (isNoColor()) return stripAnsi(s);
+    return typeof fn === 'function' ? fn(s) : s;
+  };
+}
 const paint = {
-  fg: colors.fg || ((t) => String(t)),
-  muted: colors.muted || ((t) => String(t)),
-  dim: colors.dim || colors.muted || ((t) => String(t)),
-  faint: colors.faint || colors.dim || ((t) => String(t)),
-  accent: colors.accent || ((t) => String(t)),
-  focus: colors.focus || colors.accent || ((t) => String(t)),
-  ok: colors.green || ((t) => String(t)),
-  warn: colors.yellow || colors.accent || ((t) => String(t)),
-  bad: colors.red || ((t) => String(t)),
-  purple: colors.purple || colors.accent || ((t) => String(t)),
-  border: colors.border || ((t) => String(t)),
-  surface: colors.surface || colors.panel || ((t) => String(t)),
-  selection: colors.selection || colors.accent || ((t) => String(t)),
+  fg: wrapPainter(colors.fg),
+  muted: wrapPainter(colors.muted),
+  dim: wrapPainter(colors.dim || colors.muted),
+  faint: wrapPainter(colors.faint || colors.dim),
+  accent: wrapPainter(colors.accent),
+  focus: wrapPainter(colors.focus || colors.accent),
+  ok: wrapPainter(colors.green),
+  warn: wrapPainter(colors.yellow || colors.accent),
+  bad: wrapPainter(colors.red),
+  purple: wrapPainter(colors.purple || colors.accent),
+  border: wrapPainter(colors.border),
+  surface: wrapPainter(colors.surface || colors.panel),
+  selection: wrapPainter(colors.selection || colors.accent),
 };
 
 const FALLBACK_PRESETS = [
@@ -226,7 +234,7 @@ function formatProgressBar(pct, barWidth, isFailed, isDone, isPaused) {
   const width = Math.max(6, Math.floor(Number(barWidth) || 12));
   const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
   const filled = Math.round((clamped / 100) * width);
-  const ascii = process.env.HHR_ASCII === '1';
+  const ascii = isAsciiMode();
   const fillChar = ascii ? '#' : '█';
   const emptyChar = ascii ? '-' : '░';
   const fillPainter = isFailed ? paint.bad : isDone ? paint.ok : isPaused ? paint.warn : paint.accent;
@@ -234,20 +242,22 @@ function formatProgressBar(pct, barWidth, isFailed, isDone, isPaused) {
 }
 
 function statusMeta(status, paused) {
+  const ascii = isAsciiMode();
   const s = paused ? 'paused' : String(status || 'active').toLowerCase();
-  if (s === 'paused' || s === 'interrupted') return { glyph: '⏸', label: s.toUpperCase(), color: paint.warn };
-  if (s === 'done' || s === 'completed') return { glyph: '✓', label: 'DONE', color: paint.ok };
-  if (s === 'failed' || s === 'error') return { glyph: '✗', label: 'FAILED', color: paint.bad };
-  return { glyph: '●', label: 'ACTIVE', color: paint.accent };
+  if (s === 'paused' || s === 'interrupted') return { glyph: ascii ? '||' : '⏸', label: s.toUpperCase(), color: paint.warn };
+  if (s === 'done' || s === 'completed') return { glyph: ascii ? '+' : '✓', label: 'DONE', color: paint.ok };
+  if (s === 'failed' || s === 'error') return { glyph: ascii ? 'x' : '✗', label: 'FAILED', color: paint.bad };
+  return { glyph: ascii ? '*' : '●', label: 'ACTIVE', color: paint.accent };
 }
 
 function stepMeta(status) {
+  const ascii = isAsciiMode();
   const s = String(status || 'pending').toLowerCase();
-  if (s === 'active' || s === 'running') return { glyph: '●', color: paint.accent };
-  if (s === 'done' || s === 'completed' || s === 'verified') return { glyph: '✓', color: paint.ok };
-  if (s === 'failed' || stIsError(s)) return { glyph: '✗', color: paint.bad };
-  if (s === 'skipped') return { glyph: '↷', color: paint.dim };
-  return { glyph: '○', color: paint.dim };
+  if (s === 'active' || s === 'running') return { glyph: ascii ? '*' : '●', color: paint.accent };
+  if (s === 'done' || s === 'completed' || s === 'verified') return { glyph: ascii ? '+' : '✓', color: paint.ok };
+  if (s === 'failed' || stIsError(s)) return { glyph: ascii ? 'x' : '✗', color: paint.bad };
+  if (s === 'skipped') return { glyph: ascii ? '>' : '↷', color: paint.dim };
+  return { glyph: ascii ? 'o' : '○', color: paint.dim };
 }
 
 function stIsError(s) {
@@ -255,7 +265,7 @@ function stIsError(s) {
 }
 
 function boxSet() {
-  return process.env.HHR_ASCII === '1'
+  return isAsciiMode()
     ? { tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|' }
     : { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│' };
 }
@@ -269,20 +279,23 @@ function renderWorkflowView(options = {}) {
   const activeIdx = workflows.length ? Math.max(0, Math.min(workflows.length - 1, Number(options.activeIndex) || 0)) : 0;
   const wf = workflows[activeIdx] || null;
   const paused = Boolean(options.paused || (wf && wf.paused));
+  const ascii = isAsciiMode();
   const b = boxSet();
   const regions = [];
   const rows = [];
 
   const pushBoxLine = (content = '') => {
     const lineIdx = rows.length;
-    rows.push(`${paint.border(b.v)} ${fit(content, inner)} ${paint.border(b.v)}`);
+    const clipped = clipPreserveSurface(content, inner);
+    rows.push(`${paint.border(b.v)} ${fit(clipped, inner)} ${paint.border(b.v)}`);
     return lineIdx;
   };
 
-  const titleTag = wf && workflows.length > 1
+  const rawTitleTag = wf && workflows.length > 1
     ? `WORKFLOWS (${activeIdx + 1}/${workflows.length})`
     : `WORKFLOW CONTROL (${WORKFLOW_PRESETS.length} presets)`;
-  const topFill = Math.max(2, width - visibleWidth(titleTag) - 5);
+  const titleTag = clip(rawTitleTag, Math.max(1, inner - 4));
+  const topFill = Math.max(1, width - visibleWidth(titleTag) - 5);
   rows.push(paint.border(`${b.tl}${b.h} `) + paint.accent(titleTag) + paint.border(` ${b.h.repeat(topFill)}${b.tr}`));
 
   if (!wf) {
@@ -294,11 +307,11 @@ function renderWorkflowView(options = {}) {
     pushBoxLine(paint.fg('No active or saved workflow in this session yet.'));
     pushBoxLine(paint.dim('Pick a playbook or run `/workflow auto <goal>` / `/workflow <preset> <goal>`:'));
     pushBoxLine('');
-    if (presetStart > 0) pushBoxLine(paint.dim(`  ↑ ${presetStart} earlier preset(s)`));
+    if (presetStart > 0) pushBoxLine(paint.dim(`  ${ascii ? '^' : '↑'} ${presetStart} earlier preset(s)`));
     visiblePresets.forEach((preset, offset) => {
       const idx = presetStart + offset;
       const isSelected = idx === presetSel;
-      const marker = isSelected ? paint.accent('›') : ' ';
+      const marker = isSelected ? paint.accent(ascii ? '>' : '›') : ' ';
       const num = paint.accent(`[${idx < 9 ? idx + 1 : '*'}]`);
       const name = (isSelected ? paint.selection : paint.fg)(preset.label.padEnd(15));
       const desc = paint.muted(clip(preset.summary, Math.max(12, inner - 26)));
@@ -306,7 +319,7 @@ function renderWorkflowView(options = {}) {
       regions.push({ kind: 'preset', preset: preset.id, index: idx, row: rowIdx, x1: 2, x2: width - 3 });
     });
     const presetAfter = Math.max(0, WORKFLOW_PRESETS.length - (presetStart + visiblePresets.length));
-    if (presetAfter > 0) pushBoxLine(paint.dim(`  ↓ ${presetAfter} more preset(s)`));
+    if (presetAfter > 0) pushBoxLine(paint.dim(`  ${ascii ? 'v' : '↓'} ${presetAfter} more preset(s)`));
     pushBoxLine('');
     pushBoxLine(paint.dim('Tip: Use `/workflow auto <goal>` to pick the best preset automatically.'));
     pushBoxLine(paint.muted('[Up/Down/1-9] Pick preset   [Enter] Insert   [G] Graph   [T] Timeline   [Esc] Close'));
@@ -318,26 +331,27 @@ function renderWorkflowView(options = {}) {
 
   const prog = computeWorkflowProgress(wf);
   const stMeta = statusMeta(wf.status, paused);
-  const navHint = workflows.length > 1 ? paint.dim('  [◀ / ▶ switch]') : '';
+  const navHint = workflows.length > 1 ? paint.dim(ascii ? '  [< / > switch]' : '  [◀ / ▶ switch]') : '';
   const wfTitle = stripTerminalControls(wf.title || wf.id || 'Workflow');
   pushBoxLine(`${stMeta.color(`${stMeta.glyph} ${stMeta.label}`)}  ${paint.fg(clip(wfTitle, Math.max(12, inner - 28)))}${navHint}`);
 
+  const sep = ascii ? '|' : '·';
   const bar = formatProgressBar(prog.pct, Math.min(24, Math.max(10, Math.floor(inner * 0.35))), prog.failed > 0, prog.complete && !prog.failed, paused);
-  const durTag = prog.totalDurationMs > 0 ? ` · ${Math.round(prog.totalDurationMs)}ms` : '';
-  const stats = `${prog.pct}% · ${prog.done}/${prog.total} done`
-    + (prog.failed ? ` · ${prog.failed} failed` : '')
-    + (prog.skipped ? ` · ${prog.skipped} skipped` : '')
+  const durTag = prog.totalDurationMs > 0 ? ` ${sep} ${Math.round(prog.totalDurationMs)}ms` : '';
+  const stats = `${prog.pct}% ${sep} ${prog.done}/${prog.total} done`
+    + (prog.failed ? ` ${sep} ${prog.failed} failed` : '')
+    + (prog.skipped ? ` ${sep} ${prog.skipped} skipped` : '')
     + durTag;
   pushBoxLine(`${bar}  ${paint.muted(stats)}`);
   pushBoxLine(paint.border(b.h.repeat(inner)));
 
   const steps = Array.isArray(wf.steps) ? wf.steps : [];
   const sel = steps.length ? Math.max(0, Math.min(steps.length - 1, Number(options.stepSelection) || 0)) : 0;
-  const maxStepRows = Math.max(4, height - 12);
+  const maxStepRows = Math.max(4, height - 13);
   const startIdx = Math.max(0, Math.min(sel - Math.floor(maxStepRows / 2), Math.max(0, steps.length - maxStepRows)));
   const visibleSteps = steps.slice(startIdx, startIdx + maxStepRows);
 
-  if (startIdx > 0) pushBoxLine(paint.dim(`  ↑ ${startIdx} earlier step(s)`));
+  if (startIdx > 0) pushBoxLine(paint.dim(`  ${ascii ? '^' : '↑'} ${startIdx} earlier step(s)`));
   visibleSteps.forEach((step, offset) => {
     const idx = startIdx + offset;
     const isSelected = idx === sel;
@@ -348,20 +362,20 @@ function renderWorkflowView(options = {}) {
     const titleBudget = Math.max(10, inner - 10 - hintLen);
     const rawTitle = stripTerminalControls(step.title || step.id || `Step ${idx + 1}`);
     const titleText = clip(rawTitle, titleBudget);
-    const prefix = isSelected ? paint.accent('›') : ' ';
+    const prefix = isSelected ? paint.accent(ascii ? '>' : '›') : ' ';
     const content = `${prefix} ${sm.color(sm.glyph)} ${paint.dim(`${num}.`)} ${isSelected ? paint.selection(titleText) : paint.fg(titleText)}`
       + (hintTag ? `  ${hintTag}` : '');
     const rowIdx = pushBoxLine(content);
     regions.push({ kind: 'step', index: idx, row: rowIdx, x1: 2, x2: width - 3 });
   });
   const afterCount = Math.max(0, steps.length - (startIdx + visibleSteps.length));
-  if (afterCount > 0) pushBoxLine(paint.dim(`  ↓ ${afterCount} more step(s)`));
+  if (afterCount > 0) pushBoxLine(paint.dim(`  ${ascii ? 'v' : '↓'} ${afterCount} more step(s)`));
 
   const selectedStep = steps[sel] || null;
   pushBoxLine(paint.border(b.h.repeat(inner)));
   if (selectedStep) {
     const statusLine = `Selected #${sel + 1}: ${selectedStep.status || 'pending'}`
-      + (selectedStep.note ? ` — ${stripTerminalControls(selectedStep.note)}` : ' (no note yet)');
+      + (selectedStep.note ? ` ${ascii ? '-' : '—'} ${stripTerminalControls(selectedStep.note)}` : ' (no note yet)');
     pushBoxLine(paint.muted(clip(statusLine, inner)));
   }
 
@@ -376,13 +390,32 @@ function renderWorkflowView(options = {}) {
     { id: 'timeline', label: '[T] Timeline' },
     { id: 'close', label: '[Esc] Close' },
   ];
-  const actionLine = actionParts.map((a) => paint.accent(a.label)).join('  ');
-  const actionRow = pushBoxLine(clip(actionLine, inner));
-  let cursorX = 2;
+  // wrap action buttons across lines when inner width < total action bar width so zero buttons clip off-screen
+  const actionRows = [];
+  let currentLine = [];
+  let usedCols = 0;
   for (const part of actionParts) {
-    const wPart = part.label.length;
-    regions.push({ kind: 'action', action: part.id, row: actionRow, x1: cursorX, x2: cursorX + wPart - 1 });
-    cursorX += wPart + 2;
+    const wPart = visibleWidth(part.label);
+    const addCols = currentLine.length > 0 ? wPart + 2 : wPart;
+    if (currentLine.length > 0 && usedCols + addCols > inner) {
+      actionRows.push(currentLine);
+      currentLine = [part];
+      usedCols = wPart;
+    } else {
+      currentLine.push(part);
+      usedCols += addCols;
+    }
+  }
+  if (currentLine.length > 0) actionRows.push(currentLine);
+  for (const rowParts of actionRows) {
+    const rowLine = rowParts.map((a) => paint.accent(a.label)).join('  ');
+    const actionRow = pushBoxLine(rowLine);
+    let cursorX = 2;
+    for (const part of rowParts) {
+      const wPart = visibleWidth(part.label);
+      regions.push({ kind: 'action', action: part.id, row: actionRow, x1: cursorX, x2: cursorX + wPart - 1 });
+      cursorX += wPart + 2;
+    }
   }
 
   rows.push(paint.border(`${b.bl}${b.h.repeat(Math.max(2, width - 2))}${b.br}`));
