@@ -3,6 +3,7 @@
 // standalone zero-flicker prompt box renderer — owns outer box, wrapping, and reverse-video single-cell cursor
 // never emits inner │ pipes around the > chevron and never clears the whole line on blink ticks
 const { visibleWidth, stripAnsi, clip, padRight } = require('../ansi');
+const { isNoColor, isAsciiMode } = require('./rich-widgets');
 
 // border glyph presets — rounded default, sharp optional, ascii when HHR_ASCII=1
 const BORDER_PRESETS = {
@@ -40,7 +41,7 @@ const MODE_LABELS_ASCII = {
 
 // resolve active border glyphs honoring HHR_ASCII=1 fallback
 function pickBorderSet(style = 'rounded') {
-  if (process.env.HHR_ASCII === '1') return BORDER_PRESETS.ascii;
+  if (isAsciiMode()) return BORDER_PRESETS.ascii;
   return BORDER_PRESETS[style] || BORDER_PRESETS.rounded;
 }
 
@@ -133,7 +134,7 @@ function locateCursorInRows(rows, cursorCpOffset) {
 function renderPromptRowWithCursor(rowText, cursorCol, textWidth, options = {}) {
   const budget = Math.max(1, Math.floor(Number(textWidth) || 1));
   const blinkOn = options.blinkOn !== false;
-  const noColor = Boolean(options.noColor || process.env.NO_COLOR);
+  const noColor = Boolean(options.noColor || isNoColor());
   const clean = stripAnsi(String(rowText == null ? '' : rowText));
   const cps = Array.from(clean);
 
@@ -147,7 +148,8 @@ function renderPromptRowWithCursor(rowText, cursorCol, textWidth, options = {}) 
   const totalCols = widths.reduce((a, b) => a + b, 0);
   const cursorCellPos = widths.slice(0, Math.min(cursorCol, cps.length)).reduce((a, b) => a + b, 0);
   let startCp = 0;
-  if (totalCols > budget && cursorCellPos >= budget) {
+  // slide when cursor sits at/past budget (including when totalCols === budget and cursor is at end-of-line)
+  if (totalCols >= budget && cursorCellPos + 1 > budget) {
     // slide start forward until the cursor cell fits with one spare cell for the end-of-line block
     let acc = 0;
     while (startCp < cps.length && cursorCellPos - acc + 1 > budget) {
@@ -249,10 +251,10 @@ function renderPromptBox(options = {}) {
   const outer = Math.max(8, Math.floor(Number(options.width) || 80));
   const style = options.borderStyle === 'sharp' ? 'sharp' : 'rounded';
   const borderSet = pickBorderSet(style);
-  const noColor = Boolean(options.noColor || process.env.NO_COLOR);
+  const noColor = Boolean(options.noColor || isNoColor());
   const mode = String(options.mode || 'normal');
   const borderColor = noColor ? '' : (MODE_ANSI[mode] || MODE_ANSI.normal);
-  const labelMap = process.env.HHR_ASCII === '1' ? MODE_LABELS_ASCII : MODE_LABELS;
+  const labelMap = isAsciiMode() ? MODE_LABELS_ASCII : MODE_LABELS;
   const modeLabel = options.modeLabel !== undefined ? String(options.modeLabel) : (labelMap[mode] || '');
   const paintBorder = (s) => (!noColor && borderColor ? `${borderColor}${s}\x1b[39m` : s);
 
@@ -327,8 +329,12 @@ function renderPromptBox(options = {}) {
   lines.push(renderBottomBorder(outer, borderSet, borderColor, noColor, tokenLabel));
 
   // optional dim hints line directly below bottom border
-  if (options.hints !== '' && options.hints !== false) {
-    const hintText = options.hints == null ? '? for shortcuts · / for commands' : String(options.hints);
+  if (options.hints !== '' && options.hints !== false && !(Array.isArray(options.hints) && options.hints.length === 0)) {
+    const hintText = options.hints == null
+      ? '? for shortcuts · / for commands'
+      : Array.isArray(options.hints)
+        ? options.hints.filter(Boolean).join(' · ')
+        : String(options.hints);
     const clippedHint = clip(hintText, outer);
     lines.push(noColor ? clippedHint : `\x1b[2m${clippedHint}\x1b[22m`);
   }
@@ -351,8 +357,9 @@ function renderCursorBlinkDelta({ row1Based, col1Based, charAtCursor = ' ', blin
   const r = Math.max(1, Math.floor(Number(row1Based) || 1));
   const c = Math.max(1, Math.floor(Number(col1Based) || 1));
   const ch = Array.from(String(charAtCursor || ' '))[0] || ' ';
+  const offColor = Boolean(noColor || isNoColor());
   let cell;
-  if (noColor) {
+  if (offColor) {
     cell = blinkOn && ch === ' ' ? '_' : ch;
   } else {
     cell = blinkOn ? `\x1b[7m${ch}\x1b[27m` : ch;
@@ -379,16 +386,16 @@ function renderSlashPopup({ width = 80, query = '/', commands = [], selection = 
   const sel = Math.max(0, Math.min(matches.length - 1, Math.floor(Number(selection) || 0)));
   const start = matches.length > limit ? Math.max(0, Math.min(sel - Math.floor(limit / 2), matches.length - limit)) : 0;
   const borderSet = pickBorderSet(borderStyle);
-  const offColor = Boolean(noColor || process.env.NO_COLOR);
+  const offColor = Boolean(noColor || isNoColor());
   const paintBorder = (s) => (offColor ? s : `\x1b[38;5;240m${s}\x1b[39m`);
 
   const out = [];
-  const arrows = process.env.HHR_ASCII === '1' ? '^/v' : '↑/↓';
+  const arrows = isAsciiMode() ? '^/v' : '↑/↓';
   const countTag = matches.length > limit ? ` ${start + 1}-${start + limit}/${matches.length}` : '';
-  const hdr = ` Commands (${arrows} · Tab · Enter)${countTag} `;
+  const hdr = clip(` Commands (${arrows} · Tab · Enter)${countTag} `, Math.max(1, outer - 4));
   const hdrCols = visibleWidth(hdr);
-  const dashes = Math.max(1, outer - 2 - hdrCols);
-  out.push(paintBorder(`${borderSet.tl}${borderSet.h}`) + (offColor ? hdr : `\x1b[2m${hdr}\x1b[22m`) + paintBorder(`${borderSet.h.repeat(Math.max(0, dashes - 1))}${borderSet.tr}`));
+  const dashes = Math.max(0, outer - 3 - hdrCols);
+  out.push(paintBorder(`${borderSet.tl}${borderSet.h}`) + (offColor ? hdr : `\x1b[2m${hdr}\x1b[22m`) + paintBorder(`${borderSet.h.repeat(dashes)}${borderSet.tr}`));
 
   for (let i = 0; i < limit; i++) {
     const idx = start + i;
