@@ -85,6 +85,25 @@ function isErrorResult(v) {
   return false;
 }
 
+// Avoid splitting UTF-16 surrogate pairs on head/tail truncation cuts.
+function sliceHeadSafe(text, maxLen) {
+  if (maxLen <= 0) return '';
+  if (maxLen >= text.length) return text;
+  let end = maxLen;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+function sliceTailSafe(text, tailLen) {
+  if (tailLen <= 0) return '';
+  if (tailLen >= text.length) return text;
+  let start = text.length - tailLen;
+  const first = text.charCodeAt(start);
+  if (first >= 0xdc00 && first <= 0xdfff && start + 1 < text.length) start += 1;
+  return text.slice(start);
+}
+
 // Head-truncate `text` to at most maxChars characters, ending with an honest
 // omission marker. The returned string is never longer than maxChars.
 function headTruncate(text, maxChars) {
@@ -97,8 +116,8 @@ function headTruncate(text, maxChars) {
     suffix = '\n...[HHR: truncated]';
     keep = Math.max(0, maxChars - suffix.length);
   }
-  const out = text.slice(0, keep) + suffix;
-  return out.length > maxChars ? out.slice(0, maxChars) : out;
+  const out = sliceHeadSafe(text, keep) + suffix;
+  return out.length > maxChars ? sliceHeadSafe(out, maxChars) : out;
 }
 
 // Extract lines that look like error lines, in order, verbatim.
@@ -157,16 +176,19 @@ function compressToolResult(text, maxChars) {
   for (let i = 0; i < 3; i++) {
     const room = Math.max(0, cap - errText.length - 96);
     headLen = Math.max(0, Math.min(Math.floor(room * 0.6), src.length));
-    const elided = Math.max(0, src.length - headLen - errText.length);
+    const estTailLen = Math.max(0, cap - headLen - marker.length - errText.length);
+    const elided = Math.max(0, src.length - headLen - estTailLen - errText.length);
     marker = buildMarker(elided, kept.length, errOmittedLines);
   }
 
-  let out = src.slice(0, headLen) + marker + errText;
+  let headText = sliceHeadSafe(src, headLen);
+  let out = headText + marker + errText;
   let tailLen = cap - out.length;
   if (tailLen < 0) {
     // Over before the tail: take the overage out of the head, keep errors.
-    headLen = Math.max(0, headLen + tailLen);
-    out = src.slice(0, headLen) + marker + errText;
+    headLen = Math.max(0, headText.length + tailLen);
+    headText = sliceHeadSafe(src, headLen);
+    out = headText + marker + errText;
     tailLen = cap - out.length;
     if (tailLen < 0) {
       // Still over (huge marker vs tiny cap): minimal honest marker, head 0.
@@ -175,8 +197,8 @@ function compressToolResult(text, maxChars) {
       tailLen = cap - out.length;
     }
   }
-  if (tailLen > 0) out += src.slice(src.length - tailLen);
-  return out.length > cap ? out.slice(0, cap) : out;
+  if (tailLen > 0) out += sliceTailSafe(src, tailLen);
+  return out.length > cap ? sliceHeadSafe(out, cap) : out;
 }
 
 // createContext({ budgetChars }) -> { budgetChars, allocate, compressToolResult, stats }
