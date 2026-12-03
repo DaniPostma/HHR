@@ -2,6 +2,8 @@
 
 // multi-lane animated terminal loader + smoothed ETA/rate estimator + fallback ASCII renderer
 // NEVER touch module-level arrays EIGHTHS or BRAILLE or external progress bars snap violently
+const { visibleWidth, clip, fit } = require('../ansi');
+
 const EIGHTHS = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
 const BRAILLE = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const ASCII_SPINNER = ['|', '/', '-', '\\'];
@@ -121,9 +123,9 @@ function namedSpinnerGlyph(familyName = 'braille', frame = 0, colorCode = '36') 
   return colorize(seq[idx], colorCode);
 }
 
-// strips ANSI codes safely so loader line padding never cuts mid-escape
+// strips ANSI/OSC codes safely and measures terminal display cells so padding never drifts on wide Unicode
 function visibleCellCount(text) {
-  return String(text == null ? '' : text).replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').length;
+  return visibleWidth(String(text == null ? '' : text));
 }
 
 function padOrClipLoaderLine(text, targetWidth) {
@@ -133,14 +135,14 @@ function padOrClipLoaderLine(text, targetWidth) {
   if (vis === width) return raw;
   if (vis < width) return raw + ' '.repeat(width - vis);
 
-  // ANSI-preserving clip at exact terminal column boundary
+  // ANSI-preserving codepoint clip at exact terminal column boundary (never splits surrogate pairs)
   let out = '';
   let used = 0;
   let sawAnsi = false;
   const limit = Math.max(0, width - 1);
   for (let i = 0; i < raw.length && used < limit;) {
     if (raw[i] === '\x1b') {
-      const m = raw.slice(i).match(/^\x1b\[[0-9;?]*[ -/]*[@-~]/);
+      const m = raw.slice(i).match(/^\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/);
       if (m) {
         sawAnsi = true;
         out += m[0];
@@ -148,11 +150,17 @@ function padOrClipLoaderLine(text, targetWidth) {
         continue;
       }
     }
-    out += raw[i];
-    used += 1;
-    i += 1;
+    const cp = raw.codePointAt(i);
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = raw.slice(i, i + step);
+    const cw = visibleWidth(ch);
+    if (used + cw > limit) break;
+    out += ch;
+    used += cw;
+    i += step;
   }
-  return out + '…' + (sawAnsi && !noColor() ? '\x1b[0m' : '');
+  const padAfter = ' '.repeat(Math.max(0, limit - used));
+  return out + '…' + padAfter + (sawAnsi && !noColor() ? '\x1b[39;49m' : '');
 }
 
 // smooth EWMA throughput & ETA estimator — prevents crazy ETA jumping from 2s to 99h on bursty network streams
@@ -344,7 +352,8 @@ class MultiLaneLoader {
         : bounceSweep(Math.max(10, Math.floor(w * 0.3)), frame + i);
       const etaLabel = lane.status === 'running' && metrics.etaMs != null ? ` eta ${formatDurationCompact(metrics.etaMs)}` : '';
       const detail = lane.detail ? ` · ${lane.detail}` : '';
-      const row = `${glyph} ${lane.label.slice(0, 18).padEnd(18)} ${progressText}${etaLabel}${detail}`;
+      const labelCol = fit(clip(lane.label, 18), 18);
+      const row = `${glyph} ${labelCol} ${progressText}${etaLabel}${detail}`;
       lines.push(padOrClipLoaderLine(row, w));
     }
     if (this.order.length > visibleIds.length) {
@@ -530,7 +539,7 @@ function renderGradientText(text, startRgb, endRgb, caps = null) {
     else if (info.color256) out += `\x1b[38;5;${rgbToAnsi256(r, g, b)}m${chars[i]}`;
     else out += chars[i];
   }
-  return info.truecolor || info.color256 ? `${out}\x1b[0m` : raw;
+  return info.truecolor || info.color256 ? `${out}\x1b[39m` : raw;
 }
 
 // renders streaming velocity waveform strip across width using vertical block characters
