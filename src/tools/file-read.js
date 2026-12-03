@@ -17,12 +17,28 @@ function clipViewLine(line) {
   return `${text.slice(0, LARGE_FILE_LINE_CLIP_CHARS)} [${truncatedNote(`${text.length - LARGE_FILE_LINE_CLIP_CHARS} more characters on this line`)}]`;
 }
 
-function readTextSlice(target, position, length) {
+function readTextSlice(target, position, length, fileSize = null) {
   const fd = fs.openSync(target, 'r');
   try {
     const buffer = Buffer.alloc(length);
     const read = fs.readSync(fd, buffer, 0, length, position);
-    return new TextDecoder('utf8').decode(read === length ? buffer : buffer.subarray(0, read));
+    let slice = read === length ? buffer : buffer.subarray(0, read);
+    if (position > 0) {
+      let start = 0;
+      while (start < slice.length && start < 3 && (slice[start] & 0xc0) === 0x80) start += 1;
+      if (start > 0) slice = slice.subarray(start);
+    }
+    if (fileSize != null && position + read < fileSize && slice.length > 0) {
+      let end = slice.length;
+      let cont = 0;
+      while (end > 0 && cont < 3 && (slice[end - 1] & 0xc0) === 0x80) { end -= 1; cont += 1; }
+      if (end > 0 && (slice[end - 1] & 0xc0) === 0xc0) {
+        const lead = slice[end - 1];
+        const expected = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+        if (slice.length - (end - 1) < expected) slice = slice.subarray(0, end - 1);
+      }
+    }
+    return new TextDecoder('utf8').decode(slice);
   } finally {
     fs.closeSync(fd);
   }
@@ -66,9 +82,9 @@ function countLinesBounded(target, size) {
 
 function largeFileView(target, stat, { maxReadBytes, makeResult }) {
   const perSide = Math.min(LARGE_FILE_VIEW_BYTES, Math.max(stat.size, 1));
-  const headText = readTextSlice(target, 0, perSide);
+  const headText = readTextSlice(target, 0, perSide, stat.size);
   const tailStart = Math.max(0, stat.size - perSide);
-  const tailText = tailStart > 0 ? readTextSlice(target, tailStart, stat.size - tailStart) : '';
+  const tailText = tailStart > 0 ? readTextSlice(target, tailStart, stat.size - tailStart, stat.size) : '';
   if (headText.includes('\0') || tailText.includes('\0')) {
     throw new Error(`Cannot process a binary file as UTF-8 text: ${target}`);
   }
@@ -109,10 +125,13 @@ function readFileWith(args, base, { argumentString, maxReadBytes, groundingModul
   const lines = content.split(/\r?\n/);
   const start = args.start_line == null ? 1 : Math.max(1, Math.floor(Number(args.start_line) || 1));
   const end = args.end_line == null ? lines.length : Math.max(start, Math.floor(Number(args.end_line) || start));
-  const selected = lines.slice(start - 1, end).map((line, index) => `${start + index}: ${line}`).join('\n');
   if (groundingModule && groundingModule.sharedReadTracker) {
     try { groundingModule.sharedReadTracker.markRead(target); } catch (_) {}
   }
+  if (start > lines.length) {
+    return makeResult(true, `File: ${target}\n(EOF: file has ${lines.length} line${lines.length === 1 ? '' : 's'}; requested lines ${start}-${end})`);
+  }
+  const selected = lines.slice(start - 1, end).map((line, index) => `${start + index}: ${line}`).join('\n');
   return makeResult(true, `File: ${target}\n${clipResult(selected)}`);
 }
 
