@@ -112,7 +112,7 @@ hhr providers
 hhr doctor
 hhr diag --fast
 
-# Built-in codebase tools
+# Built-in codebase & quality tools
 hhr audit                 # security, dep graph, git diff risk
 hhr bugswatter            # scan hotspots, run smoke tests, write BUGSWATTER.md
 hhr index                 # build structural symbol index
@@ -120,17 +120,30 @@ hhr dead-exports          # find unreferenced JS exports
 hhr todos                 # scan TODO/FIXME/HACK tags
 hhr budget                # check oversized files & code budget
 hhr licenses              # audit SPDX licenses
+
+# Interactive workbenches & integrations
+hhr --gui                 # Native GTK4 Desktop GUI (or --gui tk for Python Tkinter)
+hhr --hack                # Security Audit & Topology Workbench (HHR-OFFENSE)
+hhr --studio              # Native C++20 hhr-studio IDE & debugger
+hhr --crawl "topic"       # Multi-host web crawler & report synthesis (--gui)
+hhr --forge "prompt"      # Single-shot interactive app/dashboard compiler (--gui)
+hhr --swarm "prompt"      # Multi-agent site builder with 1–12 agents (--gui)
+hhr --hhr-2 ["goal"]      # HHR-2 DAG workflow & specialist agent orchestrator TUI/GUI
+hhr --trade [subcmd]      # Solana market scanner, wallet & backtest studio
+hhr --add-ai <target>     # Wire AI assistant capabilities into an app/repo
+hhr setup-shell           # Configure noglob shell wrappers & host specs
 ```
 
 ### Providers
 
 Configure providers interactively inside the TUI via `/provider` (keys are stored in `~/.hhr/config.json` with `0600` permissions).
 
-Supported out of the box:
+Supported out of the box (10 built-in providers):
 - **Anthropic** (native Messages API, streaming `tool_use` + thinking deltas)
 - **OpenAI**, **Google Gemini**, **OpenRouter**, **DeepSeek**, **Groq**, **Kilo Code**
 - **Ollama** & **LM Studio** (local, offline-first)
-- Any custom OpenAI- or Anthropic-compatible endpoint via `/provider add`
+- **DXN1 Kaggle (`dxn1kaggle`)** — plug-and-play 2× T4 Kaggle GPU llama.cpp server (`Gemma 4 E4B Q4`)
+- Any custom OpenAI- or Anthropic-compatible endpoint via `/provider add` or `UPSTREAMS`
 
 Automatic failover with backoff on `429` / `5xx`.
 
@@ -178,12 +191,12 @@ Inside the TUI, type `/` to open the scrollable command menu (70+ commands, 34 b
 <details>
 <summary>Command reference</summary>
 
-- **Workflow**: `/workflow`, `/wf`, `/plan`, `/graph`, `/waves`, `/resume`, `/presets`, `/mode [build|plan|review|architect]`
+- **Workflow & Planning**: `/workflow`, `/wf`, `/plan`, `/graph`, `/waves`, `/resume`, `/presets`, `/macro`, `/decide`, `/mode [build|plan|review|architect]`
 - **Models & Safety**: `/provider`, `/models`, `/model`, `/permissions`, `/grounding [strict|standard|off]`, `/think`, `/think-trace`
-- **Code & Audit**: `/bugswatter`, `/quickfix`, `/find`, `/tree`, `/grep`, `/refs`, `/callgraph`, `/smells`, `/audit-sec`, `/risk`, `/schema`
-- **Git & Rollback**: `/git`, `/gitlog`, `/branches`, `/diff`, `/stash`, `/undo`, `/rewind`, `/rollback`, `/evidence`, `/timeline`
-- **Sessions**: `/sessions`, `/new`, `/rename`, `/close`, `/context`, `/compact`, `/export`, `/copy`, `/history`, `/bookmarks`
-- **Diagnostics**: `/doctor`, `/health`, `/status`, `/cost`, `/bench`, `/microbench`, `/metrics`, `/ports`, `/deps`, `/env`, `/probe`, `/logs`, `/tests`, `/untested`, `/watch`
+- **Code & Audit**: `/bugswatter`, `/quickfix`, `/find`, `/tree`, `/grep`, `/pack`, `/refs`, `/callgraph`, `/smells`, `/audit-sec`, `/risk`, `/schema`, `/todos`, `/budget`, `/licenses`, `/dead-exports`
+- **Git & Rollback**: `/git`, `/gitlog`, `/churn`, `/branches`, `/diff`, `/stash`, `/undo`, `/rewind`, `/rollback`, `/evidence`, `/timeline`
+- **Sessions & Navigation**: `/sessions`, `/new`, `/rename`, `/close`, `/context`, `/compact`, `/export`, `/copy`, `/history`, `/bookmarks`, `/bm`, `/jump`, `/shortcuts`, `/skills`, `/skill-export`
+- **Diagnostics & Ops**: `/doctor`, `/health`, `/status`, `/cost`, `/stats`, `/bench`, `/microbench`, `/metrics`, `/ports`, `/deps`, `/env`, `/probe`, `/logs`, `/tests`, `/untested`, `/watch`, `/devtools`, `/release`, `/update`, `/patchnotes`
 
 </details>
 
@@ -209,13 +222,26 @@ ctest --test-dir build --output-on-failure
 
 ## Docs
 
-- [Architecture](./docs/architecture.md) — Node.js runtime, C++20 `hhr-studio`, and GTK4 addon overview
-- [CLI & Commands](./docs/cli-and-commands.md) — CLI flags, `hhr run`, `hhr --crawl`, keybindings, and slash commands
-- [Providers & Configuration](./docs/providers-and-config.md) — `~/.hhr/config.json`, providers, failover, and env vars
-- [Workflows, Grounding & Safety](./docs/workflows-and-grounding.md) — grounding engine, atomic transactions, presets, and `/bugswatter`
-- [Building Native Components](./docs/building-native.md) — CMake `hhr-studio`, GTK4 GUI addon, and verification self-checks
-- [Patch Notes](./PATCHNOTES.md) — release history and v3.5.3 changes
-- [Contributing](./CONTRIBUTING.md) — dev setup, test checks, and PR guidelines
+- [Documentation Hub](./docs/README.md) — Reading paths and complete guide index
+- [Architecture](./docs/architecture.md) — Node.js runtime, C++20 `hhr-studio`, GTK4 addons, and storage layout
+- [CLI & Commands](./docs/cli-and-commands.md) — CLI flags, workbenches, `hhr run`, keybindings, and all 70+ slash commands
+- [Providers & Configuration](./docs/providers-and-config.md) — All 10 providers, `~/.hhr/config.json`, permissions, hooks, failover, and env vars
+- [Workflows, Grounding & Safety](./docs/workflows-and-grounding.md) — Hyper-Horizon reasoning, grounding, atomic TX, DAG waves, presets, and `/bugswatter`
+- [Tools & Agent Loop](./docs/tools-and-agent-loop.md) — Agent loop guards, all 27 function tools + `spawn_subagents`, compaction, and prompt templates
+- [Gateway, Streaming & Routing](./docs/gateway-and-streaming.md) — SSE parser, watchdogs, failover, telemetry router, complexity profiler, and Kaggle GPU backend
+- [TUI Internals & Rendering](./docs/tui-internals.md) — `CellGrid` compositor, ANSI/width utilities, theme ladder, `@file` redaction, and `KeymapRegistry`
+- [Session Storage & State](./docs/session-storage-and-state.md) — `~/.hhr/` & `~/.hhr-ai/` persistence schemas, retention caps, atomic writes, and exporter
+- [Programmatic Node.js API](./docs/api-exports.md) — Subpath directory for `package.json#exports`
+- [Cookbook & Recipes](./docs/cookbook-and-recipes.md) — Guardrail hooks, MCP stdio starter, `SKILL.md` triggers, and GitHub Actions CI (`hhr run --json`)
+- [Architecture & Design Patterns](./docs/architecture-patterns.md) — Cross-ecosystem patterns (Codex `seek_sequence`, Aider PageRank repo map, DEC 2026 compositor, hooks, MCP)
+- [Skills, Prompts, Hooks & MCP](./docs/skills-and-plugins.md) — 34 built-in skills, progressive mounting, custom `SKILL.md`, `gui/sys_prompts/`, hooks, and MCP stdio
+- [DevTools & Code Intelligence](./docs/devtools-and-intelligence.md) — DevTools analyzers, BM25 search, indexer, LSP mux, AST repair, Bytecode VM, Episodic Brain, and web search
+- [Workbenches & GUIs](./docs/workbenches-and-gui.md) — 60fps TUI overlays, `--gui`, `--hack`, `--crawl`, `--forge`, `--swarm`, `--trade`, and `--add-ai`
+- [`hhr-studio` C++20 Reference](./docs/hhr-studio.md) — `hhr-studio` v1.0.0 subsystems, Obsidian Islands tokens, keymaps, `dlopen` ABI, and CTest suites
+- [Building Native Components](./docs/building-native.md) — CMake `hhr-studio`, GTK4 GUI/Hack/Trade addons, Python fallback, and verification
+- [Testing, CI & Troubleshooting](./docs/testing-and-troubleshooting.md) — Test suites, `tui-smoke.sh`, CI matrix, `manifest.json`, self-updater, and troubleshooting
+- [Patch Notes](./PATCHNOTES.md) & [Changes](./CHANGES.md) — release history and v3.5.3 changes
+- [Agent Guide](./AGENTS.md), [Contributing](./CONTRIBUTING.md) & [Security Policy](./SECURITY.md) — AI agent contract, dev setup, PR checklist, and vulnerability reporting
 
 ---
 
