@@ -4,12 +4,15 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
+const { promisify } = require('util');
 const { StringDecoder } = require('string_decoder');
+
+const execFileAsync = promisify(execFile);
 
 const { resolvePath, statFingerprint, directoryIdentity, fileFingerprint, readTextFile } = require('./tools/path-utils');
 const { truncatedNote, clipResult, clipHeadTail, previewDiffValue, redactSecrets } = require('./tools/text-clip');
-const { hasUnifiedDiffMarkers, renderDiffLines: renderDiffLinesWith, attachDiffLines, buildUnifiedDiff, buildAddedFileDiff } = require('./tools/diff-helpers');
+const { hasUnifiedDiffMarkers, renderDiffLines: renderDiffLinesWith, attachDiffLines, buildUnifiedDiff, buildAddedFileDiff, seekHunkSequence, resolveHunkReplacement } = require('./tools/diff-helpers');
 const { previewOf, firstMeaningfulLine, summaryFor } = require('./tools/summary');
 const TOOL_DEFINITIONS = require('./tools/definitions');
 const { classifyFailure, validateToolArgs: validateToolArgsWith } = require('./tools/validation');
@@ -389,12 +392,17 @@ async function writeFile(args, options, base) {
     try { groundingModule.sharedReadTracker.markCreated(target); } catch (_) {}
   }
   const syntaxCheck = await runFastSyntaxCheckForFile(target);
-  const msg = syntaxCheck && !syntaxCheck.ok
-    ? `✓ ${existing ? 'Updated' : 'Created'} ${target} (${Buffer.byteLength(content)} bytes).\n⚠ Auto-syntax check FAILED:\n${syntaxCheck.error}`
-    : `✓ ${existing ? 'Updated' : 'Created'} ${target} (${Buffer.byteLength(content)} bytes).${syntaxCheck && syntaxCheck.label ? ` [${syntaxCheck.label}]` : ''}`;
+  const msg = formatWithSyntaxCheck(`✓ ${existing ? 'Updated' : 'Created'} ${target} (${Buffer.byteLength(content)} bytes).`, syntaxCheck);
   const outcome = result(true, msg);
   attachDiffLines(outcome, existing ? buildUnifiedDiff(previousContent, content, target) : buildAddedFileDiff(content, target));
   return outcome;
+}
+
+function formatWithSyntaxCheck(baseMsg, syntaxCheck) {
+  if (syntaxCheck && !syntaxCheck.ok) {
+    return `${baseMsg}\n⚠ Auto-syntax check FAILED:\n${syntaxCheck.error}`;
+  }
+  return `${baseMsg}${syntaxCheck && syntaxCheck.label ? ` [${syntaxCheck.label}]` : ''}`;
 }
 
 // runs fast per-extension syntax validation inside the same mutation call so models never burn a round discovering syntax errors
@@ -409,12 +417,17 @@ async function runFastSyntaxCheckForFile(targetPath) {
       await execFileAsync('python3', ['-m', 'py_compile', targetPath], { timeout: 4000 });
       return { ok: true, label: 'py_compile OK' };
     }
+    if (ext === '.sh' || ext === '.bash') {
+      await execFileAsync('bash', ['-n', targetPath], { timeout: 4000 });
+      return { ok: true, label: 'bash -n OK' };
+    }
     if (ext === '.json') {
       JSON.parse(fs.readFileSync(targetPath, 'utf8'));
       return { ok: true, label: 'JSON valid' };
     }
     return null;
   } catch (err) {
+    if (err && err.code === 'ENOENT' && (ext === '.py' || ext === '.sh' || ext === '.bash')) return null;
     const out = String((err && (err.stderr || err.stdout || err.message)) || err).trim();
     return { ok: false, error: out.slice(0, 1200) };
   }
@@ -487,10 +500,7 @@ async function editFile(args, options, base) {
     throw error;
   }
   const syntaxCheck = await runFastSyntaxCheckForFile(target);
-  const baseMsg = `✓ Edited ${target}; replaced ${matches} match${matches === 1 ? '' : 'es'}.`;
-  const msg = syntaxCheck && !syntaxCheck.ok
-    ? `${baseMsg}\n⚠ Auto-syntax check FAILED:\n${syntaxCheck.error}`
-    : `${baseMsg}${syntaxCheck && syntaxCheck.label ? ` [${syntaxCheck.label}]` : ''}`;
+  const msg = formatWithSyntaxCheck(`✓ Edited ${target}; replaced ${matches} match${matches === 1 ? '' : 'es'}.`, syntaxCheck);
   return attachDiffLines(result(true, msg), buildUnifiedDiff(original, updated, target));
 }
 
@@ -520,6 +530,7 @@ async function applyPatch(args, options, base) {
   let cursor = 0;
   let additions = 0;
   let removals = 0;
+  let matchMode = 'exact';
   if (adding) {
     for (const line of lines.slice(2, -1)) {
       if (!line.startsWith('+')) throw new Error('Add File lines must begin with +.');
@@ -535,22 +546,34 @@ async function applyPatch(args, options, base) {
       hunks += 1;
       index += 1;
       const before = [];
-      const after = [];
+      const hunkOps = [];
       while (index < lines.length - 1 && !lines[index].startsWith('@@')) {
         const line = lines[index++];
         const marker = line[0];
         if (![' ', '+', '-'].includes(marker)) throw new Error('Hunk lines must start with a space, +, or -.');
-        if (marker !== '+') before.push(line.slice(1));
-        if (marker !== '-') after.push(line.slice(1));
+        const textLine = line.slice(1);
+        hunkOps.push({ marker, text: textLine });
+        if (marker !== '+') before.push(textLine);
         if (marker === '+') additions += 1;
         if (marker === '-') removals += 1;
       }
       if (!before.length) throw new Error('Each update hunk needs context or removed lines.');
-      let match = -1;
-      for (let at = cursor; at <= source.length - before.length; at += 1) {
-        if (before.every((value, offset) => source[at + offset] === value)) { match = at; break; }
+      const sought = seekHunkSequence(source, before, cursor);
+      const match = sought.index;
+      const after = match >= 0 ? resolveHunkReplacement(source, hunkOps, match, sought.mode) : null;
+      if (match < 0 || !after) {
+        let hint = '';
+        if (groundingModule && typeof groundingModule.findClosestSnippet === 'function') {
+          try {
+            const closest = groundingModule.findClosestSnippet(original, before.join('\n'));
+            if (closest && closest.snippet) {
+              hint = `\n\nClosest match in ${target} (lines ${closest.startLine}-${closest.endLine}, similarity ${Math.round(closest.score * 100)}%):\n${closest.snippet}`;
+            }
+          } catch (_) {}
+        }
+        throw new Error(`Hunk ${hunks} does not match ${target}.${hint}`);
       }
-      if (match < 0) throw new Error(`Hunk ${hunks} does not match ${target}.`);
+      if (sought.mode !== 'exact') matchMode = sought.mode;
       output.push(...source.slice(cursor, match), ...after);
       cursor = match + before.length;
     }
@@ -581,11 +604,14 @@ async function applyPatch(args, options, base) {
     try { fs.unlinkSync(temp); } catch (_) {}
     throw error;
   }
-  const diffText = (adding
-    ? [`--- /dev/null`, `+++ b/${requested}`, `@@ -0,0 +1,${Math.max(additions, 1)} @@`, ...lines.slice(2, -1)]
-    : [`--- a/${requested}`, `+++ b/${requested}`, ...lines.slice(2, -1)]
-  ).join('\n');
-  return attachDiffLines(result(true, `✓ ${adding ? 'Created' : 'Patched'} ${target} (+${additions}/-${removals} lines).`), diffText);
+  const syntaxCheck = await runFastSyntaxCheckForFile(target);
+  const diffText = adding
+    ? [`--- /dev/null`, `+++ b/${requested}`, `@@ -0,0 +1,${Math.max(additions, 1)} @@`, ...lines.slice(2, -1)].join('\n')
+    : matchMode === 'exact'
+      ? [`--- a/${requested}`, `+++ b/${requested}`, ...lines.slice(2, -1)].join('\n')
+      : buildUnifiedDiff(original, updated, requested);
+  const msg = formatWithSyntaxCheck(`✓ ${adding ? 'Created' : 'Patched'} ${target} (+${additions}/-${removals} lines).`, syntaxCheck);
+  return attachDiffLines(result(true, msg), diffText);
 }
 
 // (1.6.0, GOAT-2/CC18) apply_multi: refactor across files atomically. The
