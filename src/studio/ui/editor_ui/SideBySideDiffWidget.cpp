@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/editor_ui/SideBySideDiffWidget.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -75,9 +76,13 @@ std::string SideBySideDiffWidget::render_html() const {
     const char* lbg = r.status == DiffLineStatus::Removed ? "rgba(239,68,68,0.12)" : "transparent";
     const char* rbg = r.status == DiffLineStatus::Added ? "rgba(16,185,129,0.12)" : "transparent";
     oss << "<div style=\"padding:2px 8px;background:" << lbg << ";color:#F0F3F7;\">"
-        << (r.left_line > 0 ? std::to_string(r.left_line) : " ") << " | " << r.left_text << "</div>"
+        << (r.left_line > 0 ? std::to_string(r.left_line) : " ") << " | ";
+    append_escaped_html(oss, r.left_text);
+    oss << "</div>"
         << "<div style=\"padding:2px 8px;background:" << rbg << ";color:#F0F3F7;\">"
-        << (r.right_line > 0 ? std::to_string(r.right_line) : " ") << " | " << r.right_text << "</div>";
+        << (r.right_line > 0 ? std::to_string(r.right_line) : " ") << " | ";
+    append_escaped_html(oss, r.right_text);
+    oss << "</div>";
   }
   oss << "</div>";
   return oss.str();

@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/editor_ui/CodeEditorWidget.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -117,19 +118,21 @@ std::string CodeEditorWidget::render_html(std::size_t first_visible_line, std::s
         << "<span style=\"display:inline-block;width:46px;color:#5A6577;text-align:right;padding-right:12px;\">"
         << (ln + 1) << "</span><span style=\"color:#F0F3F7;\">";
     if (spans.empty()) {
-      oss << line;
+      append_escaped_html(oss, line);
     } else {
       std::size_t pos = 0;
       for (const auto& s : spans) {
         if (s.start > pos) {
-          oss << line.substr(pos, s.start - pos);
+          append_escaped_html(oss, std::string_view(line).substr(pos, s.start - pos));
         }
         oss << "<span style=\"color:" << editor::SyntaxHighlighter::color_hex_for_token(s.kind)
-            << ";\">" << line.substr(s.start, s.length) << "</span>";
+            << ";\">";
+        append_escaped_html(oss, std::string_view(line).substr(s.start, s.length));
+        oss << "</span>";
         pos = s.start + s.length;
       }
       if (pos < line.size()) {
-        oss << line.substr(pos);
+        append_escaped_html(oss, std::string_view(line).substr(pos));
       }
     }
     oss << "</span></div>";

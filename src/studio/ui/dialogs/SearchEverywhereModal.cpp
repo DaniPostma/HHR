@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/dialogs/SearchEverywhereModal.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -53,11 +54,18 @@ std::string SearchEverywhereModal::render_html() const {
   std::ostringstream oss;
   oss << "<div class=\"studio-popup search-everywhere\" style=\"width:640px;padding:12px;\">"
       << "<div style=\"font-size:13px;color:#FFFFFF;border-bottom:1px solid #1C2128;padding-bottom:8px;\">"
-      << "Search Everywhere · Query: " << query_ << "</div>";
+      << "Search Everywhere · Query: ";
+  append_escaped_html(oss, query_);
+  oss << "</div>";
   for (const auto& r : results_) {
     oss << "<div style=\"display:flex;justify-content:space-between;padding:6px 4px;font-size:12px;\">"
-        << "<span><strong style=\"color:#3B82F6;\">[" << r.kind << "]</strong> " << r.title << "</span>"
-        << "<span style=\"color:#94A3B8;\">" << r.shortcut << "</span></div>";
+        << "<span><strong style=\"color:#3B82F6;\">[";
+    append_escaped_html(oss, r.kind);
+    oss << "]</strong> ";
+    append_escaped_html(oss, r.title);
+    oss << "</span><span style=\"color:#94A3B8;\">";
+    append_escaped_html(oss, r.shortcut);
+    oss << "</span></div>";
   }
   oss << "</div>";
   return oss.str();

@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/editor_ui/AutocompletePopup.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <sstream>
 
@@ -45,8 +46,11 @@ std::string AutocompletePopup::render_html() const {
     const bool sel = (i == selected_index_);
     oss << "<div style=\"display:flex;justify-content:space-between;padding:5px 10px;background:"
         << (sel ? "#1E293B" : "transparent") << ";font-size:12px;\">"
-        << "<span style=\"color:#F0F3F7;\">" << items_[i].label << "</span>"
-        << "<span style=\"color:#94A3B8;\">" << items_[i].detail << "</span></div>";
+        << "<span style=\"color:#F0F3F7;\">";
+    append_escaped_html(oss, items_[i].label);
+    oss << "</span><span style=\"color:#94A3B8;\">";
+    append_escaped_html(oss, items_[i].detail);
+    oss << "</span></div>";
   }
   oss << "</div>";
   return oss.str();

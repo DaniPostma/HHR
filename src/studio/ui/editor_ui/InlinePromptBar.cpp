@@ -1,4 +1,5 @@
 #include "hhr/studio/ui/editor_ui/InlinePromptBar.hpp"
+#include "hhr/studio/ui/HtmlEscape.hpp"
 
 #include <sstream>
 
@@ -33,10 +34,15 @@ std::string InlinePromptBar::render_html() const {
       << "\" style=\"padding:8px 12px;margin:4px 12px;display:flex;align-items:center;"
       << "justify-content:space-between;gap:8px;\">"
       << "<span style=\"color:#3B82F6;font-size:12px;font-weight:600;\">Ln " << target_line_ << " · AI</span>"
-      << "<span style=\"color:#F0F3F7;font-size:12px;flex:1;\">"
-      << (prompt_text_.empty() ? "Describe code transform..." : prompt_text_) << "</span>"
-      << "<span style=\"color:" << (streaming_ ? "#10B981" : "#94A3B8") << ";font-size:11px;\">"
-      << status_ << "</span></div>";
+      << "<span style=\"color:#F0F3F7;font-size:12px;flex:1;\">";
+  if (prompt_text_.empty()) {
+    oss << "Describe code transform...";
+  } else {
+    append_escaped_html(oss, prompt_text_);
+  }
+  oss << "</span><span style=\"color:" << (streaming_ ? "#10B981" : "#94A3B8") << ";font-size:11px;\">";
+  append_escaped_html(oss, status_);
+  oss << "</span></div>";
   return oss.str();
 }
 
