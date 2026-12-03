@@ -84,6 +84,8 @@ function createMcpClient(options) {
     _closed: false,
     _malformed: 0,
     _stray: 0,
+    _notifications: 0,
+    _onNotification: typeof opts.onNotification === 'function' ? opts.onNotification : null,
   };
 
   // ---- process lifecycle ------------------------------------------------
@@ -181,9 +183,17 @@ function createMcpClient(options) {
     try { msg = JSON.parse(text); } catch (_) { client._malformed += 1; return; }
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) { client._malformed += 1; return; }
     // Server -> client request: answer method-not-found so conforming servers
-    // never hang waiting on us; plain notifications are ignored.
+    // never hang waiting on us; server notifications increment diagnostics and
+    // dispatch to the optional `onNotification({ method, params })` observer.
     if (typeof msg.method === 'string') {
-      if (msg.id !== undefined && msg.id !== null) client._replyMethodNotFound(msg.id);
+      if (msg.id !== undefined && msg.id !== null) {
+        client._replyMethodNotFound(msg.id);
+      } else {
+        client._notifications += 1;
+        if (client._onNotification) {
+          try { client._onNotification({ method: msg.method, params: msg.params }); } catch (_) {}
+        }
+      }
       return;
     }
     if (typeof msg.id !== 'number' && typeof msg.id !== 'string') { client._stray += 1; return; }
@@ -314,6 +324,11 @@ function createMcpClient(options) {
       throw new McpError(`Malformed MCP tools/call response for "${name}": expected an object`, 'MCP_MALFORMED');
     }
     return result;
+  };
+
+  client.ping = async function () {
+    await client.initialize();
+    return client._request('ping', {});
   };
 
   client.close = function () {
