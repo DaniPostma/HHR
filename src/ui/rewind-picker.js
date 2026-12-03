@@ -4,9 +4,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { visibleWidth, clip } = require('../ansi');
+const { isNoColor, isAsciiMode, renderModalTopBorder, createSurfaceRowFormatter } = require('./rich-widgets');
 
 function paint(open, close, text) {
-  if (process.env.NO_COLOR) return String(text == null ? '' : text);
+  if (isNoColor()) return String(text == null ? '' : text);
   return `${open}${String(text == null ? '' : text)}${close}`;
 }
 
@@ -59,8 +60,9 @@ function createCheckpointStore(maxItems = 20) {
     if (args.path) rawPaths.push(args.path);
     if (action.target) rawPaths.push(action.target);
     if (name === 'apply_patch' && typeof args.patch === 'string') {
-      const m = args.patch.match(/^\*\*\* (?:Update|Add) File: (.+)$/m);
-      if (m && m[1]) rawPaths.push(m[1].trim());
+      for (const m of args.patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)) {
+        if (m && m[1]) rawPaths.push(m[1].trim());
+      }
     }
     if (Array.isArray(args.edits)) {
       for (const e of args.edits) if (e && e.path) rawPaths.push(e.path);
@@ -122,41 +124,54 @@ function renderRewindPickerOverlay(termW, termH, state = {}) {
   const h = Math.max(14, Math.floor(Number(termH) || 24));
   const boxW = Math.min(72, Math.max(44, w - 8));
   const inner = boxW - 4;
-  const ascii = process.env.HHR_ASCII === '1';
+  const ascii = isAsciiMode();
+  const noColor = isNoColor();
   const b = ascii
     ? { tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|' }
     : { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│' };
-  const items = Array.isArray(state.checkpoints) ? state.checkpoints.slice(0, 9) : [];
-  const sel = items.length ? Math.max(0, Math.min(items.length - 1, Math.floor(Number(state.selection) || 0))) : 0;
-  const bgWrap = (txt) => (process.env.NO_COLOR ? txt : `\x1b[48;5;235m${txt}\x1b[49m`);
+  const allItems = Array.isArray(state.checkpoints) ? state.checkpoints.slice(0, 9) : [];
+  const maxVisible = Math.max(3, Math.min(9, h - 5));
+  const sel = allItems.length ? Math.max(0, Math.min(allItems.length - 1, Math.floor(Number(state.selection) || 0))) : 0;
+  const start = allItems.length > maxVisible
+    ? Math.min(Math.max(0, sel - Math.floor(maxVisible / 2)), allItems.length - maxVisible)
+    : 0;
+  const items = allItems.slice(start, start + maxVisible);
   const border = (s) => paint('\x1b[38;5;209m', '\x1b[39m', s);
-  const fillRow = (content, rowBg = null) => {
-    const gap = ' '.repeat(Math.max(0, inner - visibleWidth(content)));
-    const body = visibleWidth(content) > inner ? clip(content, inner) : `${content}${gap}`;
-    if (rowBg && !process.env.NO_COLOR) return `${border(b.v)} ${rowBg}${body}\x1b[39;48;5;235m ${border(b.v)}`;
-    return bgWrap(`${border(b.v)} ${body} ${border(b.v)}`);
-  };
+  const { wrapBg: bgWrap, fillRow } = createSurfaceRowFormatter({
+    inner,
+    borderChar: b.v,
+    borderPaint: border,
+    surfaceBg: '\x1b[48;5;235m',
+    noColor,
+  });
 
-  const title = ' Rewind Workspace Checkpoints ';
-  const topDashes = Math.max(1, boxW - 2 - visibleWidth(title));
+  const title = allItems.length > maxVisible
+    ? ` Rewind Workspace Checkpoints (${start + 1}-${start + items.length}/${allItems.length}) `
+    : ' Rewind Workspace Checkpoints ';
   const lines = [
-    bgWrap(border(`${b.tl}${b.h}`) + paint('\x1b[1;38;5;255m', '\x1b[22;39m', clip(title, boxW - 4)) + border(`${b.h.repeat(Math.max(0, topDashes - 1))}${b.tr}`)),
+    bgWrap(renderModalTopBorder(boxW, b, title, border, (t) => paint('\x1b[1;38;5;255m', '\x1b[22;39m', t))),
   ];
   const rowOffsets = [];
   if (!items.length) {
     lines.push(fillRow(paint('\x1b[2m', '\x1b[22m', 'No file edit checkpoints recorded yet in this run.')));
   } else {
+    const chev = ascii ? '> ' : '› ';
     for (let i = 0; i < items.length; i += 1) {
+      const idx = start + i;
       const cp = items[i];
       const names = (cp.files || []).map((f) => path.basename(f)).slice(0, 2).join(', ');
-      const fileInfo = `${(cp.files || []).length}f${names ? `: ${names}` : ''}`;
-      const isActive = i === sel;
-      const lineStr = `${isActive ? '› ' : '  '}${i + 1}. ${clip(cp.label || 'Edit', Math.max(10, inner - fileInfo.length - 9))} (${fileInfo})`;
-      rowOffsets.push({ index: i, id: cp.id, rowOffset: lines.length });
+      const rawInfo = `${(cp.files || []).length}f${names ? `: ${names}` : ''}`;
+      const fileInfo = clip(rawInfo, Math.max(6, Math.floor(inner * 0.45)));
+      const isActive = idx === sel;
+      const labelBudget = Math.max(8, inner - visibleWidth(fileInfo) - 9);
+      const lineStr = `${isActive ? chev : '  '}${idx + 1}. ${clip(cp.label || 'Edit', labelBudget)} (${fileInfo})`;
+      rowOffsets.push({ index: idx, id: cp.id, rowOffset: lines.length });
       lines.push(fillRow(paint(isActive ? '\x1b[1;38;5;209m' : '\x1b[38;5;252m', '\x1b[22;39m', lineStr), isActive ? '\x1b[48;5;238m' : null));
     }
   }
-  lines.push(fillRow(paint('\x1b[2m', '\x1b[22m', '1-9 · ↑/↓ · Enter/Click restore · Esc cancel')));
+  const sep = ascii ? '|' : '·';
+  const arrows = ascii ? '^/v' : '↑/↓';
+  lines.push(fillRow(paint('\x1b[2m', '\x1b[22m', `1-9 ${sep} ${arrows} ${sep} Enter/Click restore ${sep} Esc cancel`)));
   lines.push(bgWrap(border(`${b.bl}${b.h.repeat(Math.max(1, boxW - 2))}${b.br}`)));
 
   const startY = Math.max(1, Math.min(Math.max(1, h - lines.length - 1), Math.floor((h - lines.length) / 2)));
