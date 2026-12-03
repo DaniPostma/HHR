@@ -1,16 +1,26 @@
 'use strict';
 
 function headerValue(headers, names) {
+  if (!headers || typeof headers !== 'object') return null;
+  const hasGet = typeof headers.get === 'function';
   for (const name of names) {
     let value = null;
-    try { value = typeof headers.get === 'function' ? headers.get(name) : null; } catch (_) { value = null; }
+    if (hasGet) {
+      try { value = headers.get(name); } catch (_) { value = null; }
+    } else {
+      const target = String(name).toLowerCase();
+      for (const [k, v] of Object.entries(headers)) {
+        if (String(k).toLowerCase() === target) { value = v; break; }
+      }
+    }
+    if (Array.isArray(value)) value = value[0];
     if (value != null && String(value).trim() !== '') return String(value).trim();
   }
   return null;
 }
 
 function parseCapacityHeaders(headers) {
-  if (!headers || typeof headers.get !== 'function') return null;
+  if (!headers || typeof headers !== 'object') return null;
   const remainingRaw = headerValue(headers, ['x-gateway-remaining', 'x-ratelimit-remaining-requests']);
   const limitRaw = headerValue(headers, ['x-gateway-limit', 'x-ratelimit-limit-requests']);
   const resetRaw = headerValue(headers, ['x-gateway-reset', 'x-ratelimit-reset-requests']);
