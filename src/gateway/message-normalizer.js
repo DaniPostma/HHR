@@ -12,6 +12,21 @@ function safeJsonParseObject(raw) {
 
 function extractResponseText(parsed) {
   if (!parsed || typeof parsed !== 'object') return '';
+  if (typeof parsed.output_text === 'string' && parsed.output_text) return parsed.output_text;
+  if (Array.isArray(parsed.output)) {
+    const outTexts = [];
+    for (const item of parsed.output) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.type === 'message' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part && (part.type === 'output_text' || part.type === 'text') && typeof part.text === 'string') {
+            outTexts.push(part.text);
+          }
+        }
+      }
+    }
+    if (outTexts.length) return outTexts.join('');
+  }
   if (Array.isArray(parsed.content)) {
     const texts = parsed.content
       .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
@@ -21,11 +36,21 @@ function extractResponseText(parsed) {
   const content = parsed.choices && parsed.choices[0]
     && ((parsed.choices[0].message && parsed.choices[0].message.content) || (parsed.choices[0].delta && parsed.choices[0].delta.content));
   if (typeof content === 'string') return content;
-  if (Array.isArray(content)) return content.map((item) => (item && item.text) || '').filter(Boolean).join('\n');
+  if (Array.isArray(content)) return content.map((item) => (item && item.text) || '').filter(Boolean).join('');
   return '';
 }
 
 function extractMessageThinking(parsed) {
+  if (parsed && Array.isArray(parsed.output)) {
+    const summaries = [];
+    for (const item of parsed.output) {
+      if (!item || item.type !== 'reasoning' || !Array.isArray(item.summary)) continue;
+      for (const s of item.summary) {
+        if (s && typeof s.text === 'string' && s.text) summaries.push(s.text);
+      }
+    }
+    if (summaries.length) return summaries.join('\n');
+  }
   if (parsed && Array.isArray(parsed.content)) {
     const thoughts = parsed.content
       .filter((block) => block && block.type === 'thinking' && typeof block.thinking === 'string')
@@ -40,6 +65,19 @@ function extractMessageThinking(parsed) {
 }
 
 function responseToolCalls(parsed) {
+  if (parsed && Array.isArray(parsed.output)) {
+    const respCalls = parsed.output
+      .filter((item) => item && item.type === 'function_call' && typeof item.name === 'string')
+      .map((item, index) => ({
+        id: String(item.call_id || item.id || `call_${index}`),
+        type: 'function',
+        function: {
+          name: item.name,
+          arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments || {}),
+        },
+      }));
+    if (respCalls.length) return respCalls;
+  }
   if (parsed && Array.isArray(parsed.content)) {
     const anthropicCalls = parsed.content
       .filter((block) => block && block.type === 'tool_use' && typeof block.name === 'string')
@@ -86,6 +124,16 @@ function normalizeUsage(usage) {
     promptDetails.cache_read_tokens,
     promptDetails.cache_read_input_tokens,
   );
+  const cacheWriteTokens = usageCount(
+    usage.cache_creation_input_tokens,
+    usage.cache_write_tokens,
+    promptDetails.cache_creation_tokens,
+    promptDetails.cache_creation_input_tokens,
+  );
+  const reasoningTokens = usageCount(
+    completionDetails.reasoning_tokens,
+    usage.reasoning_tokens,
+  );
   const predictedTokens = usageCount(
     completionDetails.accepted_prediction_tokens,
     usage.accepted_prediction_tokens,
@@ -105,6 +153,8 @@ function normalizeUsage(usage) {
     inputTokens,
     outputTokens,
     cacheReadTokens,
+    cacheWriteTokens,
+    reasoningTokens,
     predictedTokens,
     rejectedPredictedTokens,
     predictionPercent: predictionTotal > 0 ? (predictedTokens / predictionTotal) * 100 : null,
