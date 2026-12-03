@@ -71,10 +71,16 @@ function sha256Hex(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
-// Same resolution rule as tools.js resolvePath: resolve against base, then
-// walk up to the nearest existing ancestor and realpath it so new paths
-// through symlinks are reported using their real destination.
+let pathUtilsModule = null;
+try {
+  const candidate = require('./tools/path-utils');
+  if (candidate && typeof candidate.resolvePath === 'function') pathUtilsModule = candidate;
+} catch (_) { pathUtilsModule = null; }
+
+// Same resolution rule as tools.js resolvePath: normalize duplicated workspace
+// prefix, resolve against base, then realpath the nearest existing ancestor.
 function resolvePath(target, base = process.cwd()) {
+  if (pathUtilsModule) return pathUtilsModule.resolvePath(target, base);
   const absolute = path.resolve(base, String(target || '.'));
   let cursor = absolute;
   const tail = [];
@@ -205,13 +211,24 @@ function planOne(raw, index, base) {
   } else {
     if (!oldText) fail(`${label}: oldText cannot be empty`);
     if (newText === null) fail(`${label}: newText or newLines is required when oldText is given`);
-    const matches = current.text.split(oldText).length - 1;
+    let searchNeedle = oldText;
+    let replaceNeedle = newText;
+    let matches = current.text.split(searchNeedle).length - 1;
+    if (!matches && current.text.includes('\r\n') && !oldText.includes('\r')) {
+      const crlfOld = oldText.replace(/\n/g, '\r\n');
+      const crlfMatches = current.text.split(crlfOld).length - 1;
+      if (crlfMatches > 0) {
+        searchNeedle = crlfOld;
+        replaceNeedle = !newText.includes('\r') ? newText.replace(/\n/g, '\r\n') : newText;
+        matches = crlfMatches;
+      }
+    }
     if (!matches) fail(`${label}: the exact oldText was not found in ${target}`, 'precondition');
     if (matches > 1 && !replaceAll) {
       fail(`${label}: found ${matches} matches in ${target}; set replaceAll:true or include more surrounding text`, 'precondition');
     }
     op = 'edit';
-    afterText = replaceAll ? current.text.split(oldText).join(newText) : current.text.replace(oldText, newText);
+    afterText = replaceAll ? current.text.split(searchNeedle).join(replaceNeedle) : current.text.replace(searchNeedle, replaceNeedle);
   }
   if (Buffer.byteLength(afterText) > MAX_FILE_BYTES) fail(`${label}: edited file exceeds ${MAX_FILE_BYTES} bytes`);
   if (afterText === current.text) fail(`${label}: edit makes no change to ${target}`);
@@ -394,7 +411,7 @@ function planPreview(plan) {
 // ---------------------------------------------------------------------------
 
 function splitLines(text) {
-  return String(text == null ? '' : text).split('\n');
+  return String(text == null ? '' : text).replace(/\r\n/g, '\n').split('\n');
 }
 
 function trimCommon(before, after) {
