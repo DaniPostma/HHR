@@ -3,7 +3,7 @@
 // devtools & live telemetry inspector overlay — tracks frame times, tool latencies, memory, and event streams
 // touch the ANSI compositing math carefully or it leaks background colors into the chat transcript
 const os = require('node:os');
-const { fit, clip, visibleWidth, stripAnsi } = require('../ansi');
+const { fit, clip, visibleWidth } = require('../ansi');
 const {
   paintAnsi,
   clampFinite,
@@ -15,6 +15,11 @@ const {
   renderStatusBadgeStrip,
   renderProgressRingAscii,
   renderBrailleWaveform,
+  isNoColor,
+  isAsciiMode,
+  renderModalTopBorder,
+  createSurfaceRowFormatter,
+  computeScrollbarThumb,
 } = require('./rich-widgets');
 
 // tab definitions for the devtools overlay (1..4 or Left/Right/Tab)
@@ -27,7 +32,7 @@ const DEVTOOLS_TABS = [
 
 // box drawing helper respecting HHR_ASCII=1 so ssh/dumb terminals don't render mojibake
 function boxChars() {
-  return process.env.HHR_ASCII === '1'
+  return isAsciiMode()
     ? { tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|', fill: '#', empty: '-' }
     : { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│', fill: '█', empty: '░' };
 }
@@ -141,7 +146,9 @@ function recordTelemetryEvent(store, kind, message, meta = {}) {
   if (store.events.length > (store.maxEvents || 300)) {
     store.events.splice(0, store.events.length - (store.maxEvents || 300));
   }
-  if (entry.kind === 'error' || entry.kind === 'err') store.counters.toolErrors += 1;
+  if (!meta || !meta.skipErrorCounter) {
+    if (entry.kind === 'error' || entry.kind === 'err') store.counters.toolErrors += 1;
+  }
   if (entry.kind === 'warn' || entry.kind === 'warning') store.counters.warnings += 1;
   return entry;
 }
@@ -190,7 +197,7 @@ function recordToolExecution(store, toolName, durationMs, ok = true) {
   st.lastMs = ms;
   if (ms > st.maxMs) st.maxMs = ms;
   pushBoundedSample(st.samples, ms, 40);
-  recordTelemetryEvent(store, ok ? 'tool' : 'error', `${name} ${ok ? 'completed' : 'failed'} in ${Math.round(ms)}ms`, { durationMs: ms });
+  recordTelemetryEvent(store, ok ? 'tool' : 'error', `${name} ${ok ? 'completed' : 'failed'} in ${Math.round(ms)}ms`, { durationMs: ms, skipErrorCounter: true });
 }
 
 // computes sorted tool latency breakdown for flame bars
@@ -309,7 +316,7 @@ function renderOverviewTab(store, innerW, runtimeInfo = {}) {
   ];
   const lines = [];
   lines.push(...renderKvGridBox('Runtime Telemetry', pairs, { width: innerW, columns: innerW >= 68 ? 2 : 1 }));
-  const sparkW = Math.max(12, innerW - 22);
+  const sparkW = Math.max(8, innerW - 24);
   const frameSpark = renderSparkline(store.frameTimesMs, { width: sparkW, colorize: true }) || paintAnsi('\x1b[2m', '\x1b[22m', '(warming up)');
   const heapSpark = renderSparkline(store.heapSamplesMb, { width: sparkW, colorize: true }) || paintAnsi('\x1b[2m', '\x1b[22m', '(sampling)');
   lines.push(`  ${paintAnsi('\x1b[38;5;75m', '\x1b[39m', 'Frame ms ')} ${frameSpark} ${paintAnsi('\x1b[2m', '\x1b[22m', `p50:${frameStats.p50.toFixed(1)}`)}`);
@@ -352,17 +359,20 @@ function renderToolsTab(store, innerW) {
 function renderEventsTab(store, innerW, maxRows, filterQuery) {
   const filtered = filterDevtoolsEvents(store, filterQuery);
   const lines = [];
+  const cap = Math.max(4, maxRows - 2);
+  const offset = clampFinite(store.scrollOffset, 0, Math.max(0, filtered.length - cap), 0);
+  const slice = filtered.slice(offset, offset + cap);
+  const ascii = isAsciiMode();
+  const sep = ascii ? '|' : '·';
+  const rangeTag = filtered.length > cap ? `${offset + 1}-${offset + slice.length}/${filtered.length}` : `${filtered.length}`;
   const headerTxt = filterQuery
-    ? `Event Stream (${filtered.length} matching "${filterQuery}")`
-    : `Event Stream (${filtered.length} events · newest first)`;
-  lines.push(paintAnsi('\x1b[1;38;5;255m', '\x1b[22;39m', headerTxt));
+    ? `Event Stream (${rangeTag} matching "${filterQuery}")`
+    : `Event Stream (${rangeTag} events ${sep} newest first)`;
+  lines.push(paintAnsi('\x1b[1;38;5;255m', '\x1b[22;39m', clip(headerTxt, innerW)));
   if (filtered.length === 0) {
     lines.push(paintAnsi('\x1b[2m', '\x1b[22m', '  (no matching events recorded)'));
     return lines;
   }
-  const cap = Math.max(4, maxRows - 2);
-  const offset = clampFinite(store.scrollOffset, 0, Math.max(0, filtered.length - cap), 0);
-  const slice = filtered.slice(offset, offset + cap);
   for (let i = 0; i < slice.length; i += 1) {
     const ev = slice[i];
     const ts = paintAnsi('\x1b[38;5;242m', '\x1b[39m', formatClockTime(ev.ts));
@@ -426,78 +436,103 @@ function renderDevtoolsOverlay(termW, termH, state = {}) {
   const boxW = Math.min(96, Math.max(48, w - 6));
   const inner = boxW - 4;
   const b = boxChars();
+  const ascii = isAsciiMode();
+  const noColor = isNoColor();
   const store = state.store || createTelemetryStore();
   const activeTab = DEVTOOLS_TABS.some((t) => t.id === state.tab) ? state.tab : (store.activeTab || 'overview');
   const query = String(state.query || '');
   const runtimeInfo = state.runtime || {};
 
-  const bgWrap = (txt) => (process.env.NO_COLOR ? txt : `\x1b[48;5;234m${txt}\x1b[49m`);
   const border = (s) => paintAnsi('\x1b[38;5;78m', '\x1b[39m', s);
-  const fillRow = (content) => {
-    const gap = ' '.repeat(Math.max(0, inner - visibleWidth(content)));
-    const body = visibleWidth(content) > inner ? clip(content, inner) : `${content}${gap}`;
-    return bgWrap(`${border(b.v)} ${body} ${border(b.v)}`);
-  };
+  const { wrapBg: bgWrap, fillRow } = createSurfaceRowFormatter({
+    inner,
+    borderChar: b.v,
+    borderPaint: border,
+    surfaceBg: '\x1b[48;5;234m',
+    noColor,
+  });
 
-  const title = ` HHR DevTools · ${activeTab.toUpperCase()} `;
-  const topDashes = Math.max(1, boxW - 2 - visibleWidth(title));
+  const sep = ascii ? '|' : '·';
+  const title = ` HHR DevTools ${sep} ${activeTab.toUpperCase()} `;
   const tabBadges = DEVTOOLS_TABS.map((t) => ({
     label: t.label,
     tone: t.id === activeTab ? 'ok' : 'muted',
   }));
-  const tabStrip = renderStatusBadgeStrip(tabBadges, inner)[0] || '';
+  const tabStripRows = renderStatusBadgeStrip(tabBadges, inner);
   const rule = paintAnsi('\x1b[38;5;239m', '\x1b[39m', b.h.repeat(inner));
 
   const lines = [
-    bgWrap(border(`${b.tl}${b.h}`) + paintAnsi('\x1b[1;38;5;255m', '\x1b[22;39m', clip(title, boxW - 4)) + border(`${b.h.repeat(Math.max(0, topDashes - 1))}${b.tr}`)),
-    fillRow(tabStrip),
-    fillRow(rule),
+    bgWrap(renderModalTopBorder(boxW, b, title, border, (t) => paintAnsi('\x1b[1;38;5;255m', '\x1b[22;39m', t))),
   ];
+  const tabStartRowOffset = lines.length;
+  for (let r = 0; r < tabStripRows.length; r += 1) {
+    lines.push(fillRow(tabStripRows[r]));
+  }
+  lines.push(fillRow(rule));
 
-  const bodyBudget = Math.max(6, h - 10);
+  const bodyBudget = Math.max(6, h - 9 - tabStripRows.length);
   let bodyLines = [];
+  let eventThumb = { scrollable: false, thumbStart: 0, thumbSize: 0 };
   if (activeTab === 'overview') {
     bodyLines = renderOverviewTab(store, inner, runtimeInfo);
   } else if (activeTab === 'tools') {
     bodyLines = renderToolsTab(store, inner);
   } else if (activeTab === 'events') {
     bodyLines = renderEventsTab(store, inner, bodyBudget, query);
+    const filteredEvents = filterDevtoolsEvents(store, query);
+    const evCap = Math.max(4, bodyBudget - 2);
+    const evOffset = clampFinite(store.scrollOffset, 0, Math.max(0, filteredEvents.length - evCap), 0);
+    const evShown = Math.max(0, bodyLines.length - 1);
+    eventThumb = computeScrollbarThumb(filteredEvents.length, evCap, evOffset, Math.max(1, Math.min(evShown, bodyBudget - 1)));
   } else {
     bodyLines = renderMemoryTab(store, inner, runtimeInfo);
   }
 
   // clip body lines so the overlay never overflows short terminal heights
   const clippedBody = bodyLines.slice(0, bodyBudget);
+  const thumbChar = ascii ? '#' : '┃';
   for (let i = 0; i < clippedBody.length; i += 1) {
-    lines.push(fillRow(clippedBody[i]));
+    const evRow = i - 1;
+    const inThumb = activeTab === 'events' && eventThumb.scrollable && evRow >= eventThumb.thumbStart && evRow < eventThumb.thumbStart + eventThumb.thumbSize;
+    lines.push(fillRow(clippedBody[i], null, inThumb ? thumbChar : null));
   }
   while (lines.length < Math.min(h - 4, 14)) {
     lines.push(fillRow(''));
   }
 
   lines.push(fillRow(rule));
+  const arrows = ascii ? '^/v' : '↑/↓';
   const footer = activeTab === 'events'
-    ? '1-4/Tab switch · Type to filter events · ↑/↓ scroll · Esc close'
-    : '1-4/Tab switch · r refresh · c clear events · Esc close';
+    ? `1-4/Tab switch ${sep} Type to filter events ${sep} ${arrows} scroll ${sep} Esc close`
+    : `1-4/Tab switch ${sep} r refresh ${sep} c clear events ${sep} Esc close`;
   lines.push(fillRow(paintAnsi('\x1b[2m', '\x1b[22m', footer)));
   lines.push(bgWrap(border(`${b.bl}${b.h.repeat(Math.max(1, boxW - 2))}${b.br}`)));
 
   const startY = Math.max(1, Math.min(Math.max(1, h - lines.length - 1), Math.floor((h - lines.length) / 2)));
   const startX = Math.max(0, Math.floor((w - boxW) / 2));
 
-  // compute clickable tab hit regions along row 1 (tabStrip)
+  // compute exact clickable tab hit regions matching renderStatusBadgeStrip wrap & pill widths
   const regions = [];
-  let xCursor = startX + 3;
+  const stripMaxW = clampFinite(inner, 24, 140, 76);
+  let rowIdx = 0;
+  let curLineCols = 0;
   for (let i = 0; i < DEVTOOLS_TABS.length; i += 1) {
     const t = DEVTOOLS_TABS[i];
-    const approxW = t.label.length + 2;
+    const pillW = Math.min(stripMaxW, t.label.length + 2);
+    const nextCols = curLineCols > 0 ? curLineCols + 1 + pillW : pillW;
+    if (nextCols > stripMaxW && curLineCols > 0) {
+      rowIdx += 1;
+      curLineCols = 0;
+    }
+    const x1 = startX + 3 + (curLineCols > 0 ? curLineCols + 1 : 0);
+    const x2 = x1 + pillW - 1;
     regions.push({
       tab: t.id,
-      y: startY + 2,
-      x1: xCursor,
-      x2: xCursor + approxW,
+      y: startY + tabStartRowOffset + rowIdx + 1,
+      x1,
+      x2,
     });
-    xCursor += approxW + 1;
+    curLineCols = curLineCols > 0 ? curLineCols + 1 + pillW : pillW;
   }
 
   return {
