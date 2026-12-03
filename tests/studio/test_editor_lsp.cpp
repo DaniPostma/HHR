@@ -85,6 +85,21 @@ bool run_editor_lsp_suite() {
   diff.compute_from_texts("a\nb\nc\n", "a\nb2\nc\n");
   STUDIO_ASSERT(diff.changed_row_count() == 2, "Diff hunk calculation mismatch");
 
+  // HTML escaping regression guard across CodeEditorWidget & SideBySideDiffWidget
+  ui::editor_ui::CodeEditorWidget xss_ed;
+  xss_ed.set_content("sample.cpp", "#include <vector>\nconst char* s = \"<script>alert(1)</script>\";\n");
+  const std::string ed_html = xss_ed.render_html();
+  STUDIO_ASSERT(ed_html.find("&lt;vector&gt;") != std::string::npos,
+                "CodeEditorWidget must escape angle brackets in code HTML");
+  STUDIO_ASSERT(ed_html.find("<script>") == std::string::npos,
+                "CodeEditorWidget must escape raw script tags");
+
+  ui::editor_ui::SideBySideDiffWidget xss_diff;
+  xss_diff.compute_from_texts("std::vector<int> a;\n", "std::vector<double> a;\n");
+  const std::string diff_html = xss_diff.render_html();
+  STUDIO_ASSERT(diff_html.find("&lt;double&gt;") != std::string::npos && diff_html.find("<double>") == std::string::npos,
+                "SideBySideDiffWidget must escape HTML metacharacters");
+
   ui::editor_ui::AutocompletePopup popup;
   popup.show(suggestions);
   STUDIO_ASSERT(popup.is_visible() && popup.selected_item() != nullptr, "Autocomplete popup failed");

@@ -110,6 +110,21 @@ bool run_execution_vcs_suite() {
   probs.set_from_sources(diags, {});
   STUDIO_ASSERT(probs.error_count() == 1 && probs.warning_count() == 1, "ProblemsPanel counts failed");
 
+  ui::panels::BuildOutputPanel build_panel;
+  build_panel.append_line("error: no matching function for std::vector<int>");
+  const std::string build_html = build_panel.render_html();
+  STUDIO_ASSERT(build_html.find("&lt;int&gt;") != std::string::npos && build_html.find("<int>") == std::string::npos,
+                "BuildOutputPanel must escape compiler angle brackets");
+
+  execution::CompilerDiagnostic xss_diag{"x\"bad.cpp", 1, 1, "error", "expected '<' & '>'"};
+  ui::panels::ProblemsPanel xss_probs;
+  xss_probs.set_from_sources({xss_diag}, {});
+  const std::string probs_html = xss_probs.render_html();
+  STUDIO_ASSERT(probs_html.find("&amp;") != std::string::npos &&
+                    probs_html.find("x&quot;bad.cpp") != std::string::npos &&
+                    probs_html.find("&#39;&lt;&#39;") != std::string::npos,
+                "ProblemsPanel must escape ampersands, quotes, and angle brackets");
+
   ui::panels::BookmarksPanel bms;
   bms.toggle_bookmark("main.cpp", 10, "entry");
   STUDIO_ASSERT(bms.entries().size() == 1, "Bookmarks toggle failed");
