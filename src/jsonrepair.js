@@ -12,6 +12,41 @@ function stripFences(text) {
   return m ? { text: m[1], did: true } : { text, did: false };
 }
 
+// Trim trailing prose after the root `{...}` object closes cleanly.
+function trimTrailingProse(text) {
+  let depth = 0;
+  let inStr = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inStr) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inStr = ch; continue; }
+    if (ch === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end === -1) return { text, did: false };
+      i = end + 1;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        const rest = text.slice(i + 1);
+        if (rest.trim()) return { text: text.slice(0, i + 1), did: true };
+        return { text, did: false };
+      }
+    }
+  }
+  return { text, did: false };
+}
+
 function stripComments(text) {
   let out = '';
   let did = false;
@@ -39,12 +74,13 @@ function stripComments(text) {
 }
 
 // Walk the text once: normalize single-quoted strings, quote bare keys, map
-// Python literals, drop trailing commas, escape raw newlines inside strings,
-// and close any brackets/strings left open by truncation.
+// Python/JS literals, drop trailing commas, escape raw newlines & control chars
+// inside strings, recover truncated values/escapes, and close open brackets.
 function normalize(text) {
   const notes = new Set();
   let out = '';
   const stack = [];
+  const stringStarts = []; // track exact start offsets in `out` for safe key rollback
   let i = 0;
   const n = text.length;
   const lastSignificant = () => {
@@ -56,6 +92,7 @@ function normalize(text) {
     if (ch === '"' || ch === "'") {
       const quote = ch;
       if (quote === "'") notes.add('single-quoted strings');
+      const startInOut = out.length;
       let body = '';
       i += 1;
       let closed = false;
@@ -63,7 +100,34 @@ function normalize(text) {
         const c = text[i];
         if (c === '\\') {
           const next = text[i + 1];
-          if (next === "'" ) { body += "'"; } else if (next === undefined) { /* dangling */ } else body += c + next;
+          if (next === undefined) {
+            notes.add('dangling escape');
+            i += 1;
+            break;
+          }
+          if (next === "'") {
+            body += "'";
+            i += 2;
+            continue;
+          }
+          if (next === 'u') {
+            const hex = text.slice(i + 2, i + 6);
+            if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+              body += `\\u${hex}`;
+              i += 6;
+            } else if (i + 6 >= n) {
+              // Truncated \uXXXX escape at EOF
+              notes.add('truncated unicode escape');
+              i = n;
+              break;
+            } else {
+              body += '\\\\u';
+              i += 2;
+            }
+            continue;
+          }
+          if ('"\\/bfnrt'.includes(next)) body += c + next;
+          else body += `\\\\${next}`;
           i += 2;
           continue;
         }
@@ -71,12 +135,19 @@ function normalize(text) {
         if (c === '\n') { body += '\\n'; notes.add('raw newline in string'); i += 1; continue; }
         if (c === '\r') { i += 1; continue; }
         if (c === '\t') { body += '\\t'; i += 1; continue; }
+        if (c.charCodeAt(0) < 0x20) {
+          body += `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`;
+          notes.add('control character in string');
+          i += 1;
+          continue;
+        }
         if (c === '"' && quote === "'") { body += '\\"'; i += 1; continue; }
         body += c;
         i += 1;
       }
       if (!closed) notes.add('unterminated string');
       out += `"${body}"`;
+      stringStarts.push({ start: startInOut, end: out.length - 1 });
       continue;
     }
     if (ch === '{' || ch === '[') { stack.push(ch === '{' ? '}' : ']'); out += ch; i += 1; continue; }
@@ -92,24 +163,40 @@ function normalize(text) {
       const word = text.slice(i, j);
       let k = j;
       while (k < n && /\s/.test(text[k])) k += 1;
-      if (text[k] === ':' ) { out += `"${word}"`; notes.add('unquoted keys'); i = j; continue; }
-      if (word === 'True') { out += 'true'; notes.add('python literals'); } else if (word === 'False') { out += 'false'; notes.add('python literals'); } else if (word === 'None' || word === 'undefined') { out += 'null'; notes.add('python literals'); } else out += word;
+      if (text[k] === ':') { out += `"${word}"`; notes.add('unquoted keys'); i = j; continue; }
+      if (word === 'True') { out += 'true'; notes.add('python literals'); }
+      else if (word === 'False') { out += 'false'; notes.add('python literals'); }
+      else if (word === 'None' || word === 'undefined' || word === 'NaN' || word === 'Infinity') {
+        out += 'null';
+        notes.add('python literals');
+      } else if (j === n && ('true'.startsWith(word) || 'false'.startsWith(word) || 'null'.startsWith(word))) {
+        const completed = 'true'.startsWith(word) ? 'true' : 'false'.startsWith(word) ? 'false' : 'null';
+        out += completed;
+        notes.add('truncated literal');
+      } else {
+        out += word;
+      }
       i = j; continue;
     }
     out += ch;
     i += 1;
   }
-  // Truncation: dangling comma/colon, then close open structures.
+  // Truncation: drop incomplete numeric tokens, dangling comma/colon (plus key), then close open structures.
   if (stack.length) {
     notes.add('truncated JSON');
+    out = out.replace(/(-?\d+(?:\.\d+)?[eE][+-]?|-?\d+\.|-)$/, (m) => {
+      if (m === '-') return '0';
+      if (m.endsWith('.')) return `${m}0`;
+      return m.replace(/[eE][+-]?$/, '');
+    });
     let at = lastSignificant();
     while (at >= 0 && (out[at] === ',' || out[at] === ':')) {
       if (out[at] === ':') {
-        // key without value: drop the key too
         out = out.slice(0, at);
         const keyEnd = lastSignificant();
         if (keyEnd >= 0 && out[keyEnd] === '"') {
-          const keyStart = out.lastIndexOf('"', keyEnd - 1);
+          const span = stringStarts.slice().reverse().find((s) => s.end === keyEnd);
+          const keyStart = span ? span.start : out.lastIndexOf('"', keyEnd - 1);
           out = out.slice(0, Math.max(0, keyStart));
         }
       } else out = out.slice(0, at);
@@ -134,6 +221,8 @@ function parseLoose(input) {
   let text = fenced.text;
   const firstBrace = text.indexOf('{');
   if (firstBrace > 0) { text = text.slice(firstBrace); repaired.push('leading prose'); }
+  const trimmedTail = trimTrailingProse(text);
+  if (trimmedTail.did) { text = trimmedTail.text; repaired.push('trailing prose'); }
   const commentless = stripComments(text);
   if (commentless.did) repaired.push('comments');
   const norm = normalize(commentless.text);
