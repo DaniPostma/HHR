@@ -2,6 +2,7 @@
 
 // animated warm gold/amber Update Available modal with frosted backdrop and drifting ember particles
 const { stripAnsi, visibleWidth, clip, padRight } = require('../ansi');
+const { isNoColor, isAsciiMode, renderModalTopBorder, clipPreserveSurface, restoreSurfaceAfterReset } = require('./rich-widgets');
 
 const EMBER_GLYPHS = ['▪', '▫', '✦', '·', '▪'];
 const EMBER_PALETTE = [
@@ -107,12 +108,55 @@ function particleColorFor(p) {
   return rgbFg(r, g, b);
 }
 
-// plot single ember glyphs onto plain dimmed backdrop row without overflowing column width
+// slice plain text by exact terminal cell columns so wide Unicode/emojis never misalign centered modals
+function sliceCellsPlain(plainText, startCol, endCol) {
+  const s = stripAnsi(String(plainText || ''));
+  const targetW = Math.max(0, endCol - startCol);
+  if (targetW === 0) return '';
+  let out = '';
+  let col = 0;
+  for (let i = 0; i < s.length && col < endCol;) {
+    const cp = s.codePointAt(i);
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = s.slice(i, i + step);
+    const cw = visibleWidth(ch);
+    if (cw === 0) {
+      if (col >= startCol && col < endCol) out += ch;
+      i += step;
+      continue;
+    }
+    const next = col + cw;
+    if (next <= startCol) {
+      col = next;
+      i += step;
+      continue;
+    }
+    if (col < startCol && next > startCol) {
+      // wide glyph straddles startCol: emit one space for the visible right half
+      out += ' ';
+      col = next;
+      i += step;
+      continue;
+    }
+    if (next > endCol) {
+      // wide glyph straddles endCol: emit one space so column count matches targetW
+      out += ' ';
+      col = endCol;
+      break;
+    }
+    out += ch;
+    col = next;
+    i += step;
+  }
+  const curW = visibleWidth(out);
+  return curW < targetW ? out + ' '.repeat(targetW - curW) : out;
+}
+
+// plot single ember glyphs onto dimmed backdrop cells without overflowing column width on wide glyphs
 function injectEmbersOnRow(dimmedRow, width, embersOnRow, ascii) {
-  if (!embersOnRow || !embersOnRow.length) return dimmedRow;
-  const chars = Array.from(stripAnsi(dimmedRow));
-  while (chars.length < width) chars.push(' ');
-  const noColor = Boolean(process.env.NO_COLOR || process.env.HHR_NO_COLOR === '1');
+  if (!embersOnRow || !embersOnRow.length || width <= 0) return dimmedRow;
+  const plain = sliceCellsPlain(stripAnsi(dimmedRow), 0, width);
+  const noColor = isNoColor();
   const fgBase = noColor ? '' : (useTruecolor() ? '\x1b[38;2;70;74;84m' : '\x1b[38;5;240m');
   const bgBase = noColor ? '' : (useTruecolor() ? '\x1b[48;2;12;13;17m' : '\x1b[48;5;233m');
   const byCol = new Map();
@@ -120,14 +164,34 @@ function injectEmbersOnRow(dimmedRow, width, embersOnRow, ascii) {
     const col = Math.round(p.x);
     if (col >= 0 && col < width) byCol.set(col, p);
   }
+  // map backdrop text to 1-cell slots (replacing 2-cell chars with two 1-cell entries if overwritten by an ember)
+  const cells = [];
+  for (let i = 0; i < plain.length;) {
+    const cp = plain.codePointAt(i);
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = plain.slice(i, i + step);
+    const cw = visibleWidth(ch);
+    if (cw === 2) {
+      cells.push(ch, '');
+    } else if (cw === 1) {
+      cells.push(ch);
+    }
+    i += step;
+  }
+  while (cells.length < width) cells.push(' ');
   let out = `${fgBase}${bgBase}`;
   for (let c = 0; c < width; c += 1) {
     const em = byCol.get(c);
     if (em) {
       const gl = ascii && em.glyph === '✦' ? '*' : (ascii && (em.glyph === '▪' || em.glyph === '▫') ? '.' : em.glyph);
       out += noColor ? gl : `${particleColorFor(em)}${gl}${fgBase}`;
-    } else {
-      out += chars[c] || ' ';
+      if (c + 1 < width && cells[c + 1] === '') cells[c + 1] = ' ';
+    } else if (cells[c] !== '') {
+      if (cells[c + 1] === '' && byCol.has(c + 1)) {
+        out += ' ';
+      } else {
+        out += cells[c];
+      }
     }
   }
   return noColor ? out : `${out}\x1b[39;49m`;
@@ -139,12 +203,12 @@ function renderUpdateModalOverlay(termW, termH, bgRows = [], state = {}) {
   const h = Math.max(16, Math.floor(Number(termH) || 24));
   const boxW = Math.min(68, Math.max(44, w - 10));
   const inner = boxW - 4;
-  const ascii = process.env.HHR_ASCII === '1';
+  const ascii = isAsciiMode();
   const b = ascii
     ? { tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|', spark: '*', bolt: '>', barFull: '#', barEmpty: '-' }
     : { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│', spark: '✦', bolt: '⚡', barFull: '━', barEmpty: '─' };
 
-  const noColor = Boolean(process.env.NO_COLOR || process.env.HHR_NO_COLOR === '1');
+  const noColor = isNoColor();
   const surfaceBg = rgbBg(23, 20, 16);
   const goldBorder = rgbFg(255, 202, 40);
   const amberBorder = rgbFg(255, 143, 0);
@@ -155,27 +219,30 @@ function renderUpdateModalOverlay(termW, termH, bgRows = [], state = {}) {
   const resetAttr = noColor ? '' : '\x1b[22;39m';
 
   const fillCardRow = (styledContent, activeRow = false) => {
-    const gap = ' '.repeat(Math.max(0, inner - visibleWidth(styledContent)));
-    const clipped = visibleWidth(styledContent) > inner ? clip(styledContent, inner) : `${styledContent}${gap}`;
     const rowBg = activeRow && !noColor ? rgbBg(48, 38, 22) : surfaceBg;
-    return `${surfaceBg}${amberBorder}${b.v}${rowBg} ${clipped} ${surfaceBg}${amberBorder}${b.v}${reset}`;
+    const clipped = clipPreserveSurface(styledContent, inner, noColor ? '' : rowBg);
+    const gap = ' '.repeat(Math.max(0, inner - visibleWidth(clipped)));
+    const body = restoreSurfaceAfterReset(`${clipped}${gap}`, rowBg);
+    return `${surfaceBg}${amberBorder}${b.v}${rowBg} ${body} ${surfaceBg}${amberBorder}${b.v}${reset}`;
   };
 
   const badge = ` ${b.spark} UPDATE AVAILABLE `;
-  const topDashes = Math.max(1, boxW - 2 - visibleWidth(badge));
-  const topLine = `${surfaceBg}${goldBorder}${b.tl}${b.h}${goldBold}${badge}${resetAttr}${amberBorder}${b.h.repeat(Math.max(0, topDashes - 1))}${b.tr}${reset}`;
+  const topLine = `${surfaceBg}${renderModalTopBorder(boxW, b, badge, (s) => `${amberBorder}${s}`, (t) => `${goldBold}${t}${resetAttr}`)}${reset}`;
 
-  const curVer = String(state.currentVersion || '3.5.2').replace(/^v/i, '');
+  const curVer = String(state.currentVersion || '3.5.3').replace(/^v/i, '');
   const nextVer = String(state.nextVersion || 'latest').replace(/^v/i, '');
   const commitTag = state.commitHash ? ` (${state.commitHash})` : '';
+  const sep = ascii ? '|' : '·';
+  const arrow = ascii ? '->' : '→';
+  const nextDisplay = /^\d/.test(nextVer) ? `v${nextVer}` : nextVer;
   const delta = state.delta && typeof state.delta === 'object' ? state.delta : null;
   const countsText = delta
-    ? `+${(delta.added || []).length} added · ~${(delta.updated || []).length} updated · -${(delta.removed || []).length} removed`
+    ? `+${(delta.added || []).length} added ${sep} ~${(delta.updated || []).length} updated ${sep} -${(delta.removed || []).length} removed`
     : (state.summary || 'Atomic staged update ready');
 
   const lines = [
     topLine,
-    fillCardRow(`${ink}v${curVer} → ${goldBold}${nextVer.startsWith('3.') ? 'v' + nextVer : nextVer}${resetAttr}${muted}${commitTag}`),
+    fillCardRow(`${ink}v${curVer} ${arrow} ${goldBold}${nextDisplay}${resetAttr}${muted}${commitTag}`),
     fillCardRow(`${muted}${clip(countsText, inner)}`),
     fillCardRow(''),
   ];
@@ -194,17 +261,19 @@ function renderUpdateModalOverlay(termW, termH, bgRows = [], state = {}) {
       `1. ${b.bolt} Update Now & Relaunch`,
       '2. Later (Esc)',
     ];
+    const activeArrow = ascii ? '> ' : '❯ ';
     for (let i = 0; i < opts.length; i += 1) {
       optionOffsets.push({ index: i, rowOffset: lines.length });
       const active = i === sel;
-      const label = `${active ? '❯ ' : '  '}${opts[i]}`;
+      const label = `${active ? activeArrow : '  '}${opts[i]}`;
       lines.push(fillCardRow(active ? `${goldBold}${label}${resetAttr}` : `${muted}${label}`, active));
     }
     if (state.error) {
       lines.push(fillCardRow(`${rgbFg(255, 107, 107)}${clip(state.error, inner)}`));
     }
     lines.push(fillCardRow(''));
-    lines.push(fillCardRow(`${muted}${clip('1/2 · ↑/↓ · Enter · Click · Esc', inner)}`));
+    const navArrows = ascii ? '^/v' : '↑/↓';
+    lines.push(fillCardRow(`${muted}${clip(`1/2 ${sep} ${navArrows} ${sep} Enter ${sep} Click ${sep} Esc`, inner)}`));
   }
 
   lines.push(`${surfaceBg}${amberBorder}${b.bl}${b.h.repeat(Math.max(1, boxW - 2))}${b.br}${reset}`);
@@ -220,15 +289,15 @@ function renderUpdateModalOverlay(termW, termH, bgRows = [], state = {}) {
     if (y >= startY && y < startY + boxH) {
       const cardRow = lines[y - startY];
       const bgDim = dimBackdropRow(bgRows[y] || '', w);
-      const plainBg = Array.from(stripAnsi(bgDim));
-      const leftStr = plainBg.slice(0, startX).join('');
-      const rightStr = plainBg.slice(startX + boxW).join('');
+      const plainBg = stripAnsi(bgDim);
+      const leftStr = sliceCellsPlain(plainBg, 0, startX);
+      const rightStr = sliceCellsPlain(plainBg, startX + boxW, w);
       const leftEmbers = particles.filter((p) => Math.round(p.y) === y && Math.round(p.x) < startX);
       const rightEmbers = particles.filter((p) => Math.round(p.y) === y && Math.round(p.x) >= startX + boxW)
         .map((p) => ({ ...p, x: p.x - (startX + boxW) }));
-      const leftOut = injectEmbersOnRow(leftStr, startX, leftEmbers, ascii);
+      const leftOut = leftEmbers.length ? injectEmbersOnRow(leftStr, startX, leftEmbers, ascii) : dimBackdropRow(leftStr, startX);
       const rightW = Math.max(0, w - startX - boxW);
-      const rightOut = injectEmbersOnRow(rightStr, rightW, rightEmbers, ascii);
+      const rightOut = rightEmbers.length ? injectEmbersOnRow(rightStr, rightW, rightEmbers, ascii) : dimBackdropRow(rightStr, rightW);
       frameRows.push(`${leftOut}${cardRow}${rightOut}`);
     } else if (y === h - 1 && bgRows[y]) {
       frameRows.push(bgRows[y]);
