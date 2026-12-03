@@ -2,8 +2,19 @@
 
 // fuzzy command palette & action launcher overlay — Ctrl+P / Ctrl+K style instant jump
 // built with raw imperative scoring loops so it stays fast even with 500+ actions
-const { visibleWidth, clip, fit, stripAnsi } = require('../ansi');
-const { paintAnsi, clampFinite, renderStatusBadgeStrip } = require('./rich-widgets');
+const { visibleWidth, clip, fit } = require('../ansi');
+const {
+  paintAnsi,
+  clampFinite,
+  renderStatusBadgeStrip,
+  isNoColor,
+  isAsciiMode,
+  renderModalTopBorder,
+  formatScrolledInputValue,
+  createSurfaceRowFormatter,
+  computeScrollbarThumb,
+  highlightQueryMatches,
+} = require('./rich-widgets');
 
 // category display priority so core navigation always floats above obscure maintenance junk
 const CATEGORY_ORDER = {
@@ -230,23 +241,14 @@ function listPaletteCategories(indexObj) {
   return ['All', ...cats];
 }
 
-// highlights matched character indices inside the action label without breaking ansi resets
+// highlights matched codepoint runs inside the action label without splitting surrogates or breaking ansi resets
 function highlightMatchedLabel(rawLabel, matchedIndices, maxW, isActive) {
-  const plain = clip(String(rawLabel || ''), maxW);
-  if (process.env.NO_COLOR || !Array.isArray(matchedIndices) || matchedIndices.length === 0) {
-    return paintAnsi(isActive ? '\x1b[1;38;5;255m' : '\x1b[38;5;252m', '\x1b[22;39m', plain);
-  }
-  const matchSet = new Set(matchedIndices);
-  let out = '';
-  const baseOpen = isActive ? '\x1b[1;38;5;255m' : '\x1b[38;5;252m';
-  for (let i = 0; i < plain.length; i += 1) {
-    if (matchSet.has(i)) {
-      out += `\x1b[1;38;5;214m${plain[i]}\x1b[22;39m`;
-    } else {
-      out += `${baseOpen}${plain[i]}\x1b[22;39m`;
-    }
-  }
-  return out;
+  return highlightQueryMatches(rawLabel, matchedIndices, maxW, {
+    baseOpen: isActive ? '\x1b[1;38;5;255m' : '\x1b[38;5;252m',
+    baseClose: '\x1b[22;39m',
+    matchOpen: '\x1b[1;38;5;214m',
+    matchClose: '\x1b[22;39m',
+  });
 }
 
 // renders the centered floating Command Palette overlay with category tabs, fuzzy highlights, and mouse hit regions
@@ -255,7 +257,8 @@ function renderCommandPaletteOverlay(termW, termH, state = {}) {
   const h = clampFinite(termH, 16, 120, 24);
   const boxW = Math.min(82, Math.max(46, w - 8));
   const inner = boxW - 4;
-  const ascii = process.env.HHR_ASCII === '1';
+  const ascii = isAsciiMode();
+  const noColor = isNoColor();
   const b = ascii
     ? { tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|' }
     : { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│' };
@@ -272,28 +275,30 @@ function renderCommandPaletteOverlay(termW, termH, state = {}) {
     : 0;
   const visible = ranked.slice(start, start + maxVisible);
 
-  const bgWrap = (txt) => (process.env.NO_COLOR ? txt : `\x1b[48;5;235m${txt}\x1b[49m`);
   const border = (s) => paintAnsi('\x1b[38;5;75m', '\x1b[39m', s);
-  const fillRow = (content, rowBg = null) => {
-    const gap = ' '.repeat(Math.max(0, inner - visibleWidth(content)));
-    const body = visibleWidth(content) > inner ? clip(content, inner) : `${content}${gap}`;
-    if (rowBg && !process.env.NO_COLOR) return `${border(b.v)} ${rowBg}${body}\x1b[39;48;5;235m ${border(b.v)}`;
-    return bgWrap(`${border(b.v)} ${body} ${border(b.v)}`);
-  };
+  const { wrapBg: bgWrap, fillRow } = createSurfaceRowFormatter({
+    inner,
+    borderChar: b.v,
+    borderPaint: border,
+    surfaceBg: '\x1b[48;5;235m',
+    noColor,
+  });
 
   const title = ` Command Palette (${ranked.length}/${indexObj.items.length}) `;
-  const topDashes = Math.max(1, boxW - 2 - visibleWidth(title));
-  // build category filter pills strip
+  // build category filter pills strip and keep active category visible if wrapped on narrow screens
   const catBadges = [];
   for (let c = 0; c < categories.length; c += 1) {
     catBadges.push({ label: categories[c], tone: categories[c] === activeCat ? 'accent' : 'muted' });
   }
-  const catLine = renderStatusBadgeStrip(catBadges, inner)[0] || '';
+  const catLines = renderStatusBadgeStrip(catBadges, inner);
+  const catLine = catLines.find((row) => row.includes(` ${activeCat} `) || row.includes(`[${activeCat}]`)) || catLines[0] || '';
   const rule = paintAnsi('\x1b[38;5;240m', '\x1b[39m', b.h.repeat(inner));
+  const chev = ascii ? '> ' : '› ';
+  const shownQuery = formatScrolledInputValue(query, Math.max(4, inner - 3));
 
   const lines = [
-    bgWrap(border(`${b.tl}${b.h}`) + paintAnsi('\x1b[1;38;5;255m', '\x1b[22;39m', clip(title, boxW - 4)) + border(`${b.h.repeat(Math.max(0, topDashes - 1))}${b.tr}`)),
-    fillRow(`${paintAnsi('\x1b[38;5;75m', '\x1b[39m', '› ')}${paintAnsi('\x1b[38;5;255m', '\x1b[39m', query || '')}${paintAnsi('\x1b[7m', '\x1b[27m', ' ')}`),
+    bgWrap(renderModalTopBorder(boxW, b, title, border, (t) => paintAnsi('\x1b[1;38;5;255m', '\x1b[22;39m', t))),
+    fillRow(`${paintAnsi('\x1b[38;5;75m', '\x1b[39m', chev)}${paintAnsi('\x1b[38;5;255m', '\x1b[39m', shownQuery)}${paintAnsi('\x1b[7m', '\x1b[27m', ' ')}`),
     fillRow(catLine),
     fillRow(rule),
   ];
@@ -302,26 +307,33 @@ function renderCommandPaletteOverlay(termW, termH, state = {}) {
   if (visible.length === 0) {
     lines.push(fillRow(paintAnsi('\x1b[2m', '\x1b[22m', query ? `No actions match "${query}"` : 'No actions in this category')));
   } else {
+    const maxKeyW = Math.min(20, Math.max(8, Math.floor(inner * 0.32)));
+    const thumbChar = ascii ? '#' : '┃';
+    const sb = computeScrollbarThumb(ranked.length, visible.length, start, visible.length);
     for (let i = 0; i < visible.length; i += 1) {
       const idx = start + i;
       const entry = visible[i];
       const it = entry.item;
       const isActive = idx === sel;
       const catTag = paintAnsi('\x1b[38;5;141m', '\x1b[39m', fit(it.category.slice(0, 8), 8));
-      const keyTag = it.shortcut ? paintAnsi('\x1b[38;5;214m', '\x1b[39m', `[${it.shortcut}]`) : '';
+      const shortKey = it.shortcut ? clip(it.shortcut, maxKeyW) : '';
+      const keyTag = shortKey ? paintAnsi('\x1b[38;5;214m', '\x1b[39m', `[${shortKey}]`) : '';
       const suffix = ` ${catTag}${keyTag ? ' ' + keyTag : ''}`;
       const labelBudget = Math.max(12, inner - 3 - visibleWidth(suffix));
-      const prefix = isActive ? paintAnsi('\x1b[38;5;75m', '\x1b[39m', '› ') : '  ';
+      const prefix = isActive ? paintAnsi('\x1b[38;5;75m', '\x1b[39m', chev) : '  ';
       const labelTxt = highlightMatchedLabel(it.label, entry.matchedIndices, labelBudget, isActive);
       const leftTxt = `${prefix}${labelTxt}`;
       const pad = ' '.repeat(Math.max(1, inner - visibleWidth(leftTxt) - visibleWidth(suffix)));
+      const inThumb = sb.scrollable && i >= sb.thumbStart && i < sb.thumbStart + sb.thumbSize;
       rowOffsets.push({ index: idx, item: it, rowOffset: lines.length });
-      lines.push(fillRow(`${leftTxt}${pad}${suffix}`, isActive ? '\x1b[48;5;238m' : null));
+      lines.push(fillRow(`${leftTxt}${pad}${suffix}`, isActive ? '\x1b[48;5;238m' : null, inThumb ? thumbChar : null));
     }
   }
 
+  const sep = ascii ? '|' : '·';
+  const arrows = ascii ? '^/v' : '↑/↓';
   lines.push(fillRow(rule));
-  lines.push(fillRow(paintAnsi('\x1b[2m', '\x1b[22m', 'Type to filter · Tab category · ↑/↓ select · Enter/Click run · Esc')));
+  lines.push(fillRow(paintAnsi('\x1b[2m', '\x1b[22m', `Type to filter ${sep} Tab category ${sep} ${arrows} select ${sep} Enter/Click run ${sep} Esc`)));
   lines.push(bgWrap(border(`${b.bl}${b.h.repeat(Math.max(1, boxW - 2))}${b.br}`)));
 
   const startY = Math.max(1, Math.min(Math.max(1, h - lines.length - 1), Math.floor((h - lines.length) / 2)));
