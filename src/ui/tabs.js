@@ -3,6 +3,7 @@
 // standalone top session tab-bar renderer — fixes `×>` collisions, underline bleed,
 // and missing dark pill background on active tab while emitting exact SGR click hitRegions
 const { visibleWidth, stripAnsi, clip, padRight } = require('../ansi');
+const { isNoColor, isAsciiMode, clipPreserveSurface } = require('./rich-widgets');
 
 // scrub control bytes from session titles so rogue newlines don't wreck row 1
 function sanitizeTabTitle(title) {
@@ -19,7 +20,7 @@ function cellLen(s) {
 
 // build fg/bg/attr safe ANSI stylers — never use \x1b[0m so terminal canvas stays intact
 function styleText(open, close, text) {
-  if (process.env.NO_COLOR) return String(text == null ? '' : text);
+  if (isNoColor()) return String(text == null ? '' : text);
   return `${open}${String(text == null ? '' : text)}${close}`;
 }
 
@@ -32,12 +33,15 @@ function renderTabBar(width, state = {}) {
   const activeId = state.activeId;
   const activeIndex = Math.max(0, sessions.findIndex((s) => s && s.id === activeId));
   const hoverX = state.hoverX;
-  const ascii = process.env.HHR_ASCII === '1';
+  const ascii = isAsciiMode();
+  const closeChar = ascii ? 'x' : '×';
+  const leftChev = ascii ? '<' : '‹';
+  const rightChev = ascii ? '>' : '›';
   const hitRegions = [];
 
   // ultra-narrow degenerate fallback (< 10 cols)
   if (total < 10) {
-    const compact = padRight(clip('× +', total), total);
+    const compact = padRight(clip(`${closeChar} +`, total), total);
     hitRegions.push({ start: 1, end: 1, action: 'close', id: sessions[activeIndex].id, part: 'close' });
     const plusIdx = compact.indexOf('+');
     if (plusIdx >= 0) hitRegions.push({ start: plusIdx + 1, end: plusIdx + 1, action: 'new', part: 'plus' });
@@ -48,23 +52,30 @@ function renderTabBar(width, state = {}) {
   if (total < 34) {
     const active = sessions[activeIndex];
     const countBadge = sessions.length > 1 ? ` ${sessions.length}` : '';
-    const tailText = ` ×${countBadge} + `;
-    const titleCap = Math.max(1, total - 4 - cellLen(tailText));
+    const plusPlain = total >= (6 + cellLen(countBadge) + 1) ? ' + ' : '+';
+    const overhead = 3 + cellLen(countBadge) + cellLen(plusPlain); // ' ' + title + ' ' + closeChar + countBadge + plusPlain
+    const titleCap = Math.max(1, total - overhead);
     const title = clip(sanitizeTabTitle(active.title), titleCap);
-    const leftPad = ' ';
-    const titlePart = styleText('\x1b[1;4;38;5;255m', '\x1b[22;24;39m', title);
-    const pill = styleText('\x1b[48;5;237m', '\x1b[49m', `${leftPad}${titlePart} `)
-      + styleText('\x1b[38;5;209m', '\x1b[39m', '×')
-      + (countBadge ? styleText('\x1b[38;5;110m', '\x1b[39m', countBadge) : '')
-      + styleText('\x1b[1;38;5;209m', '\x1b[22;39m', ' + ');
+    const titleW = cellLen(title);
 
-    // register close hit-region first (covering 1 cell left of ×) so close never gets shadowed by switch
-    const labelEnd = 1 + cellLen(title);
-    hitRegions.push({ start: Math.max(1, labelEnd), end: labelEnd + 2, action: 'close', id: active.id, part: 'close' });
-    hitRegions.push({ start: 1, end: Math.max(1, labelEnd - 1), action: 'switch', id: active.id, part: 'tab' });
-    const plusStart = total - 2;
-    hitRegions.push({ start: plusStart, end: total, action: 'new', part: 'plus' });
-    return { lines: [padRight(clip(pill, total), total)], hitRegions };
+    // compute exact 1-based hit regions matching rendered cell columns
+    const tabRegion = { start: 1, end: 1 + titleW, action: 'switch', id: active.id, part: 'tab' };
+    const closeRegion = { start: 2 + titleW, end: 3 + titleW, action: 'close', id: active.id, part: 'close' };
+    const plusStart = 4 + titleW + cellLen(countBadge);
+    const plusRegion = { start: plusStart, end: plusStart + cellLen(plusPlain) - 1, action: 'new', part: 'plus' };
+    hitRegions.push(closeRegion, tabRegion, plusRegion);
+
+    const hovClose = Number.isFinite(hoverX) && hoverX >= closeRegion.start && hoverX <= closeRegion.end;
+    const hovPlus = Number.isFinite(hoverX) && hoverX >= plusRegion.start && hoverX <= plusRegion.end;
+    const titlePart = styleText('\x1b[1;4;38;5;255m', '\x1b[22;24;39m', title);
+    const closeStyled = styleText(hovClose ? '\x1b[1;38;5;203m' : '\x1b[38;5;209m', hovClose ? '\x1b[22;39m' : '\x1b[39m', closeChar);
+    const plusStyled = styleText(hovPlus ? '\x1b[1;38;5;209m' : '\x1b[1;38;5;209m', '\x1b[22;39m', plusPlain);
+    const pill = styleText('\x1b[48;5;237m', '\x1b[49m', ` ${titlePart} `)
+      + closeStyled
+      + (countBadge ? styleText('\x1b[38;5;110m', '\x1b[39m', countBadge) : '')
+      + plusStyled;
+    const fitted = cellLen(pill) <= total ? padRight(pill, total) : padRight(clipPreserveSurface(pill, total), total);
+    return { lines: [fitted], hitRegions };
   }
 
   // compute natural padded width for each tab: exact ` <title> × ` (4 overhead cells + title)
@@ -80,7 +91,11 @@ function renderTabBar(width, state = {}) {
   let last = activeIndex;
   const plusStr = ' + ';
   const sepPlain = ascii ? '|' : '│';
-  let usedCols = tabSlotWidth(activeIndex, true);
+  const initLeftLen = first > 0 ? cellLen(`${leftChev}${first} `) : 0;
+  const initRightLen = last < sessions.length - 1 ? cellLen(` ${sessions.length - last - 1}${rightChev}`) : 0;
+  const activeMax = Math.max(8, total - initLeftLen - initRightLen - cellLen(plusStr));
+  const activeSlotW = Math.min(tabSlotWidth(activeIndex, true), activeMax);
+  let usedCols = activeSlotW;
 
   while (true) {
     const candidates = [];
@@ -92,8 +107,8 @@ function renderTabBar(width, state = {}) {
     for (const cand of candidates) {
       const nf = cand.side === 'left' ? first - 1 : first;
       const nl = cand.side === 'right' ? last + 1 : last;
-      const lBadge = nf > 0 ? `‹${nf} ` : '';
-      const rBadge = nl < sessions.length - 1 ? ` ${sessions.length - nl - 1}›` : '';
+      const lBadge = nf > 0 ? `${leftChev}${nf} ` : '';
+      const rBadge = nl < sessions.length - 1 ? ` ${sessions.length - nl - 1}${rightChev}` : '';
       const nextUsed = usedCols + 1 + tabSlotWidth(cand.idx, false); // +1 for separator
       if (nextUsed + cellLen(lBadge) + cellLen(rBadge) + cellLen(plusStr) <= total) {
         first = nf;
@@ -106,8 +121,8 @@ function renderTabBar(width, state = {}) {
     if (!grew) break;
   }
 
-  const leftBadgePlain = first > 0 ? `‹${first} ` : '';
-  const rightBadgePlain = last < sessions.length - 1 ? ` ${sessions.length - last - 1}›` : '';
+  const leftBadgePlain = first > 0 ? `${leftChev}${first} ` : '';
+  const rightBadgePlain = last < sessions.length - 1 ? ` ${sessions.length - last - 1}${rightChev}` : '';
   let col = 1; // 1-based terminal column for SGR mouse hit regions
   let output = '';
 
@@ -127,7 +142,7 @@ function renderTabBar(width, state = {}) {
   for (let i = first; i <= last; i++) {
     const sess = sessions[i];
     const isActive = i === activeIndex;
-    const slotW = tabSlotWidth(i, isActive);
+    const slotW = isActive ? activeSlotW : tabSlotWidth(i, false);
     const titleCap = Math.max(1, slotW - 4); // exact 4 overhead cells: ' ' + title + ' × '
     const label = sanitizeTabTitle(sess.title);
     const clippedLabel = clip(label, titleCap);
@@ -141,10 +156,10 @@ function renderTabBar(width, state = {}) {
     const hovTab = Number.isFinite(hoverX) && hoverX >= tabRegion.start && hoverX <= tabRegion.end;
     const hovClose = Number.isFinite(hoverX) && hoverX >= closeRegion.start && hoverX <= closeRegion.end;
     const closeGlyph = hovClose
-      ? styleText('\x1b[1;38;5;203m', '\x1b[22;39m', '×')
+      ? styleText('\x1b[1;38;5;203m', '\x1b[22;39m', closeChar)
       : isActive
-        ? styleText('\x1b[38;5;209m', '\x1b[39m', '×')
-        : styleText('\x1b[2;38;5;245m', '\x1b[22;39m', '×');
+        ? styleText('\x1b[38;5;209m', '\x1b[39m', closeChar)
+        : styleText('\x1b[2;38;5;245m', '\x1b[22;39m', closeChar);
 
     if (isActive) {
       // dark pill background (\x1b[48;5;237m) + crisp underline strictly under title text (never padding!)
@@ -188,7 +203,7 @@ function renderTabBar(width, state = {}) {
     : styleText('\x1b[38;5;209m', '\x1b[39m', plusStr);
 
   return {
-    lines: [padRight(clip(output, total), total)],
+    lines: [cellLen(output) <= total ? padRight(output, total) : padRight(clipPreserveSurface(output, total), total)],
     hitRegions,
   };
 }
