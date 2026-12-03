@@ -992,6 +992,139 @@ function searchSkeletonsAcrossRepo(repoIndex, pattern, maxResults = 30) {
   return hits;
 }
 
+/**
+ * Ranks repository files using Personalized PageRank over import/reference
+ * edges (inspired by Aider's `repomap.py`) biased toward `focusFiles` and
+ * `focusSymbols`, and formats a compact skeleton summary within `budgetChars`.
+ */
+function buildDependencyEdges(rootDir, repoIndex) {
+  const reverse = buildReverseDependencyMap(rootDir);
+  const files = Array.from(repoIndex.files.keys());
+  const fileSet = new Set(files);
+  const outgoing = new Map(files.map((f) => [f, new Set()]));
+  const byBasename = new Map();
+
+  for (const absPath of files) {
+    const base = path.basename(absPath);
+    if (!byBasename.has(base)) byBasename.set(base, []);
+    byBasename.get(base).push(absPath);
+  }
+
+  for (const [target, importers] of reverse.entries()) {
+    if (!fileSet.has(target)) continue;
+    for (const importer of importers) {
+      if (outgoing.has(importer) && importer !== target) outgoing.get(importer).add(target);
+    }
+  }
+
+  const importRe = /(?:from\s+['"](\.[^'"]+)['"]|import\s+(?:[^'"]+\s+from\s+)?['"](\.[^'"]+)['"]|#include\s+"([^"]+)")/g;
+  for (const absPath of files) {
+    let raw = '';
+    try { raw = fs.readFileSync(absPath, 'utf8'); } catch (_) { continue; }
+    importRe.lastIndex = 0;
+    let m;
+    while ((m = importRe.exec(raw)) !== null) {
+      const ref = m[1] || m[2] || m[3] || '';
+      if (!ref) continue;
+      const base = path.basename(ref);
+      const exactDir = path.resolve(path.dirname(absPath), ref);
+      const candidates = [exactDir, `${exactDir}.js`, `${exactDir}.ts`, `${exactDir}.py`, ...(byBasename.get(base) || [])];
+      for (const cand of candidates) {
+        if (fileSet.has(cand) && cand !== absPath) {
+          outgoing.get(absPath).add(cand);
+          break;
+        }
+      }
+    }
+  }
+  return outgoing;
+}
+
+function rankRepoMapPageRank(rootDir, options = {}) {
+  const root = path.resolve(rootDir || process.cwd());
+  const exts = Array.isArray(options.exts) && options.exts.length
+    ? options.exts
+    : ['.js', '.cjs', '.mjs', '.ts', '.tsx', '.py', '.go', '.rs', '.cpp', '.hpp', '.c', '.h'];
+  const damping = Number.isFinite(options.damping) ? Math.min(0.95, Math.max(0.5, options.damping)) : 0.85;
+  const iterations = Number.isFinite(options.iterations) ? Math.max(5, Math.floor(options.iterations)) : 25;
+  const limit = Number.isFinite(options.limit) ? Math.max(1, Math.floor(options.limit)) : 20;
+  const maxSymbolsPerFile = Number.isFinite(options.maxSymbolsPerFile) ? Math.max(1, Math.floor(options.maxSymbolsPerFile)) : 8;
+  const budgetChars = Number.isFinite(options.budgetChars) ? Math.max(200, Math.floor(options.budgetChars)) : 4000;
+
+  const repo = new RepoIndex(root);
+  repo.scan(exts);
+  const files = Array.from(repo.files.keys());
+  if (!files.length) return { ranked: [], formatted: '' };
+
+  const focusFileSet = new Set((options.focusFiles || []).map((f) => path.resolve(root, String(f))));
+  const focusSymSet = new Set((options.focusSymbols || []).map((s) => String(s).toLowerCase()));
+  const outgoing = buildDependencyEdges(root, repo);
+
+  const personal = new Map();
+  let personalSum = 0;
+  for (const filePath of files) {
+    const entry = repo.files.get(filePath);
+    let weight = 1 + Math.min(3, entry.symbolCount * 0.05);
+    if (focusFileSet.has(filePath)) weight += 12;
+    for (const sym of entry.symbols) {
+      if (focusSymSet.has(String(sym.name || '').toLowerCase())) weight += 4;
+    }
+    personal.set(filePath, weight);
+    personalSum += weight;
+  }
+  for (const filePath of files) personal.set(filePath, personal.get(filePath) / personalSum);
+
+  let scores = new Map(personal);
+  for (let step = 0; step < iterations; step += 1) {
+    const next = new Map();
+    for (const f of files) next.set(f, (1 - damping) * personal.get(f));
+    let dangling = 0;
+    for (const u of files) {
+      const targets = outgoing.get(u);
+      const r = scores.get(u) || 0;
+      if (!targets || targets.size === 0) {
+        dangling += r;
+        continue;
+      }
+      const share = (damping * r) / targets.size;
+      for (const v of targets) next.set(v, (next.get(v) || 0) + share);
+    }
+    if (dangling > 0) {
+      for (const f of files) next.set(f, next.get(f) + damping * dangling * personal.get(f));
+    }
+    scores = next;
+  }
+
+  const ranked = files
+    .map((filePath) => {
+      const entry = repo.files.get(filePath);
+      return {
+        file: path.relative(root, filePath) || filePath,
+        absPath: filePath,
+        score: Number((scores.get(filePath) || 0).toFixed(6)),
+        lines: entry.totalLines,
+        symbols: entry.symbolCount,
+        topSymbols: entry.symbols.slice(0, maxSymbolsPerFile).map((s) => `L${s.line} ${s.kind} ${s.name}`),
+      };
+    })
+    .sort((a, b) => b.score - a.score || b.symbols - a.symbols || a.file.localeCompare(b.file))
+    .slice(0, limit);
+
+  const blocks = [];
+  let usedChars = 0;
+  for (const item of ranked) {
+    const block = repo.formatCompactSkeleton(item.absPath, maxSymbolsPerFile);
+    if (blocks.length > 0 && usedChars + block.length + 2 > budgetChars) break;
+    blocks.push(block);
+    usedChars += block.length + 2;
+  }
+
+  return {
+    ranked: ranked.map(({ absPath: _abs, ...rest }) => rest),
+    formatted: blocks.join('\n\n'),
+  };
+}
+
 module.exports.parsePackageManifestDeps = parsePackageManifestDeps;
 module.exports.parseMakefileTargets = parseMakefileTargets;
 module.exports.parseCargoManifest = parseCargoManifest;
@@ -999,3 +1132,4 @@ module.exports.discoverBuildSystems = discoverBuildSystems;
 module.exports.buildReverseDependencyMap = buildReverseDependencyMap;
 module.exports.rankHotZonesBySizeAndCoupling = rankHotZonesBySizeAndCoupling;
 module.exports.searchSkeletonsAcrossRepo = searchSkeletonsAcrossRepo;
+module.exports.rankRepoMapPageRank = rankRepoMapPageRank;
