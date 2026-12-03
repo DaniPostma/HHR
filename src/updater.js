@@ -60,6 +60,8 @@ function compareSemver(aRaw, bRaw) {
 
 function isManagedInstallPath(relPath) {
   const norm = String(relPath || '').replace(/\\/g, '/');
+  if (!norm || norm.includes('\0') || norm.startsWith('/') || /^[A-Za-z]:/.test(norm)) return false;
+  if (norm.split('/').some((seg) => seg === '..' || seg === '.')) return false;
   return MANAGED_PREFIXES.some((p) => (p.endsWith('/') ? norm.startsWith(p) : norm === p));
 }
 
@@ -94,7 +96,7 @@ function scanManagedHashes(rootDir) {
       const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
       if (ent.name === 'node_modules' || ent.name === '.git' || ent.name.startsWith('.staging')) continue;
       if (ent.isDirectory()) {
-        if (nextRel === 'bin' || nextRel === 'src' || nextRel.startsWith('src/') || nextRel === 'gui' || nextRel.startsWith('gui/')) walk(nextRel);
+        if (nextRel === 'bin' || nextRel === 'src' || nextRel.startsWith('src/') || nextRel === 'gui' || nextRel.startsWith('gui/') || nextRel === 'hack' || nextRel.startsWith('hack/')) walk(nextRel);
       } else if (ent.isFile() && isManagedInstallPath(nextRel)) {
         const hash = sha256File(path.join(rootDir, nextRel));
         if (hash) map[nextRel] = hash;
@@ -181,14 +183,19 @@ function writeFingerprint(filesMap) {
   } catch (_) {}
 }
 
+function cacheBustUrl(url) {
+  const raw = String(url || '');
+  return `${raw}${raw.includes('?') ? '&' : '?'}ts=${Date.now()}`;
+}
+
 async function fetchJsonRemote(url) {
-  const res = await fetch(`${url}?ts=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+  const res = await fetch(cacheBustUrl(url), { cache: 'no-store', signal: AbortSignal.timeout(10000) });
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
   return res.json();
 }
 
 async function fetchBufferRemote(url) {
-  const res = await fetch(`${url}?ts=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
+  const res = await fetch(cacheBustUrl(url), { cache: 'no-store', signal: AbortSignal.timeout(20000) });
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
   return Buffer.from(await res.arrayBuffer());
 }
