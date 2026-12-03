@@ -2,6 +2,10 @@
 
 const { visibleWidth, stripAnsi } = require('./ansi');
 
+const COMPOSITOR_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  : null;
+
 // brute-force double-buffered cell-grid terminal compositor + box/sparkline/split-pane renderer
 // wrapped in synchronized DEC 2026 frames so fast TUI updates never tear on Kitty/WezTerm/Ghostty
 const BOX_STYLES = {
@@ -51,7 +55,7 @@ class CellGrid {
     const iy = Math.floor(y);
     if (!this.inBounds(ix, iy)) return;
     const idx = this.index(ix, iy);
-    this.cells[idx] = ch && ch.length > 0 ? ch : ' ';
+    this.cells[idx] = ch === '' ? '' : (ch && ch.length > 0 ? ch : ' ');
     if (style) {
       this.fg[idx] = style.fg !== undefined ? style.fg : null;
       this.bg[idx] = style.bg !== undefined ? style.bg : null;
@@ -92,14 +96,10 @@ class CellGrid {
     const clean = stripAnsi(String(text == null ? '' : text));
     let col = Math.floor(x);
     let written = 0;
-    for (let i = 0; i < clean.length && written < maxCols; ) {
-      const cp = clean.codePointAt(i);
-      const step = cp > 0xffff ? 2 : 1;
-      const glyph = clean.slice(i, i + step);
+    const putGlyph = (glyph) => {
       const gw = visibleWidth(glyph);
-      i += step;
-      if (gw === 0) continue;
-      if (col >= this.width) break;
+      if (gw === 0) return true;
+      if (col >= this.width || written + gw > maxCols) return false;
       if (col >= 0) {
         this.set(col, iy, glyph, style);
         if (gw === 2 && col + 1 < this.width) {
@@ -108,6 +108,20 @@ class CellGrid {
       }
       col += gw;
       written += gw;
+      return true;
+    };
+    if (COMPOSITOR_SEGMENTER && /[^\x00-\x7f]/.test(clean)) {
+      for (const { segment } of COMPOSITOR_SEGMENTER.segment(clean)) {
+        if (!putGlyph(segment)) break;
+      }
+      return written;
+    }
+    for (let i = 0; i < clean.length && written < maxCols; ) {
+      const cp = clean.codePointAt(i);
+      const step = cp > 0xffff ? 2 : 1;
+      const glyph = clean.slice(i, i + step);
+      i += step;
+      if (!putGlyph(glyph)) break;
     }
     return written;
   }
@@ -312,15 +326,17 @@ function groupDiffRuns(ops) {
   for (const op of ops) {
     const canExtend = cur &&
       cur.y === op.y &&
-      cur.x + cur.text.length === op.x &&
+      cur.x + cur.colSpan === op.x &&
       sameStyle(cur.fg, cur.bg, cur.attrs, op.fg, op.bg, op.attrs);
     if (canExtend) {
       cur.text += op.ch;
+      cur.colSpan += 1;
     } else {
       if (cur) runs.push(cur);
       cur = {
         x: op.x,
         y: op.y,
+        colSpan: 1,
         text: op.ch,
         fg: op.fg,
         bg: op.bg,
