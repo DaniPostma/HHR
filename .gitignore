@@ -29,3 +29,13 @@ Thumbs.db
 # Local machine symlink & rules
 HHR-STUDIO
 rules/
+
+# build related files
+agent1.md
+agent2.md
+agent3.md
+agent4.md
+AGENTS.md
+STUDIO_EXECUTION_PLAN.md
+formyselfupdate.md
+
