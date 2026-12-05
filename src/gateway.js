@@ -8,12 +8,40 @@ const { extractDelta, createSseParser, sseErrorDetail } = require('./gateway/sse
 const { safeJsonParseObject, extractResponseText, extractMessageThinking, responseToolCalls, usageCount, normalizeUsage } = require('./gateway/message-normalizer');
 const { requestFailureMessage, networkFailureMessage } = require('./gateway/error-messages');
 
+// The implicit thinking level used when the caller passes none and the user has
+// not stored one: reasoning-capable providers keep hyper (settings.DEFAULTS),
+// providers without reasoning support fall back to the normal budget instead of
+// reserving hyper's 32k+ of output tokens they cannot use.
+const REASONING_CAPABLE_PROVIDERS = new Set(['kilocode', 'kilo', 'openrouter', 'deepseek']);
+function defaultThinkingLevelForActiveProvider() {
+  const stored = settingsModule && typeof settingsModule.readSettings === 'function'
+    ? (settingsModule.readSettings() || {}).thinkingLevel
+    : '';
+  return stored || (REASONING_CAPABLE_PROVIDERS.has(activeProviderId()) ? 'hyper' : 'normal');
+}
+
+function isReasoningCapableProvider(providerId) {
+  return REASONING_CAPABLE_PROVIDERS.has(String(providerId || '').trim().toLowerCase());
+}
+
+// Custom provider base URLs are frequently pasted with the resource path
+// already attached (…/v1, …/v1/models, trailing slashes). Appending "/models"
+// blindly produced duplicated segments such as /v1/models/models, which made
+// the model picker fall back to an empty curated list for custom providers.
+function buildModelListUrl(baseUrl) {
+  const base = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return '';
+  const withoutModels = base.replace(/\/models$/i, '').replace(/\/+$/, '');
+  return `${withoutModels}/models`;
+}
+
 function resolveEffectiveThinkingLevel(overrideLevel) {
   let raw = overrideLevel || process.env.HHR_THINKING_LEVEL || '';
   if (!raw && settingsModule && typeof settingsModule.readSettings === 'function') {
     try { raw = settingsModule.readSettings().thinkingLevel || ''; } catch (_) {}
   }
-  return hyperHorizonModule ? hyperHorizonModule.normalizeThinkingLevel(raw, 'hyper') : (String(raw || 'hyper').toLowerCase());
+  const fallback = defaultThinkingLevelForActiveProvider();
+  return hyperHorizonModule ? hyperHorizonModule.normalizeThinkingLevel(raw, fallback) : (String(raw || fallback).toLowerCase());
 }
 
 const KILOCODE_URL = 'https://ai-gateway.kilo.ai/api/v1/chat/completions';
@@ -646,12 +674,13 @@ async function fetchProviderModels(provider) {
   try {
     const headers = providersModule ? providersModule.buildAuthHeaders(provider, keyInfo.key) : {};
     delete headers['Content-Type'];
+    const modelListUrl = buildModelListUrl(provider.baseUrl);
     const init = { headers, signal: controller.signal, cache: 'no-store' };
     if (isLoopbackUrl(provider.baseUrl)) {
       const dispatcher = getDirectDispatcher();
       if (dispatcher) init.dispatcher = dispatcher;
     }
-    const response = await fetch(`${provider.baseUrl}/models`, init);
+    const response = await fetch(modelListUrl, init);
     if (!response.ok) throw new Error(`${provider.label} /models returned ${response.status}`);
     const payload = await response.json();
     const rawList = Array.isArray(payload && payload.data)
@@ -823,6 +852,8 @@ function clampMaxOutputTokens(requested, modelId = '', providerId = '') {
   const p = String(providerId || '').toLowerCase();
   let cap = 131072;
   if (p === 'dxn1kaggle') cap = 2048;
+  else if (/deepseek-reasoner/.test(m)) cap = 65536;
+  else if (/deepseek-chat|deepseek-v3/.test(m)) cap = 32768;
   else if (m.includes('gemini') || p.includes('gemini') || p.includes('google')) cap = 65536;
   else if (/claude-3-5|claude-3\.5|haiku/.test(m)) cap = 8192;
   else if (/claude-.*4[.-]6/.test(m)) cap = 128000;
@@ -830,7 +861,6 @@ function clampMaxOutputTokens(requested, modelId = '', providerId = '') {
   else if (/gpt-4o|gpt-4-turbo/.test(m)) cap = 16384;
   else if (/gpt-4\.1/.test(m)) cap = 32768;
   else if (/\b(?:o1|o3|o4|gpt-5)\b/.test(m)) cap = 100000;
-  else if (/deepseek-chat|deepseek-v3/.test(m)) cap = 8192;
   else if (/deepseek|qwen|llama|mistral/.test(m) || /groq|together|fireworks|cerebras|nvidia/.test(p)) cap = 65536;
   if (Number.isFinite(envCap) && envCap >= 256) cap = Math.min(cap, envCap);
   return Math.min(req, cap);
@@ -979,7 +1009,18 @@ function buildModelRequest({ model, provider = null, prompt, messages, tools, to
   if (protocol === 'anthropic-messages') {
     body = buildAnthropicBody({ model: route.model, providerId: route.providerId || route.route, conversation, tools, toolChoice, thinkingLevel: effThink, omitThinking: omitReasoningEffort });
   } else {
-    let maxTokens = Array.isArray(tools) && tools.length ? 131072 : (thinkSpec ? Math.max(32768, thinkSpec.maxTokens) : 32768);
+    const hasTools = Array.isArray(tools) && tools.length > 0;
+    const reasoningProvider = isReasoningCapableProvider(route.providerId || route.route);
+    let maxTokens;
+    if (hasTools) {
+      // Tool arguments often contain real code or patches; generous headroom
+      // avoids truncated JSON while a reasoning provider still thinks deeply.
+      maxTokens = 131072;
+    } else if (thinkSpec && reasoningProvider) {
+      maxTokens = Math.max(32768, thinkSpec.maxTokens);
+    } else {
+      maxTokens = 32768;
+    }
     if (thinkSpec && effThink === 'hyper') maxTokens = Math.max(maxTokens, thinkSpec.maxTokens);
     maxTokens = clampMaxOutputTokens(maxTokens, route.model, route.providerId || route.route);
     if (route.providerId === 'dxn1kaggle') {
