@@ -1307,7 +1307,7 @@ function providerFormPresentation() {
     baseUrl: 'Include the version path, e.g. http://localhost:8000/v1',
     protocol: 'Press Enter for openai (chat/completions). Type anthropic for the Messages API.',
     apiKey: f.kind === 'key' ? 'Stored in ~/.hhr/config.json with 0600 permissions.' : 'Optional. Leave empty for local servers.',
-    model: 'Optional. The model used when you switch to this provider.',
+    model: 'Optional. Leave blank to auto-fetch from the gateway’s /models endpoint.',
   };
   const order = f.kind === 'key' ? ['apiKey'] : PROVIDER_FORM_STEPS;
   const done = order.slice(0, order.indexOf(f.step)).map((step) => ({
@@ -1343,6 +1343,8 @@ function submitProviderForm(raw) {
       if (!text) { f.error = 'Enter a key, or press esc to cancel.'; return render(); }
       const cfg = settings.readSettings();
       persistProviderChange({ providerKeys: { ...(cfg.providerKeys || {}), [f.targetId]: text } });
+      if (typeof gateway.invalidateProviderModelCache === 'function') gateway.invalidateProviderModelCache(f.targetId);
+      if (f.targetId === selectedProvider) loadModelCatalog(selectedProvider);
       showToast(`Saved API key for ${f.targetId} (${providersLib.maskKey(text)})`);
       providerForm = null; input.clear(); return render();
     }
@@ -1359,8 +1361,9 @@ function submitProviderForm(raw) {
     selectedProvider = id;
     if (f.data.model) selectedModel = f.data.model;
     persistProviderChange({ customProviders });
+    if (typeof gateway.invalidateProviderModelCache === 'function') gateway.invalidateProviderModelCache(id);
     loadModelCatalog(selectedProvider);
-    showToast(`Added provider ${id}. Press t to test it.`);
+    showToast(f.data.model ? `Added provider ${id}. Press t to test it.` : `Added provider ${id}. Fetching models…`);
     providerForm = null;
     input.clear();
     const rows = providerRows();
@@ -1534,10 +1537,26 @@ function loadModelCatalog(provider = selectedProvider) {
     if (request !== modelCatalogRequest || modelCatalogProvider !== provider) return;
     modelCatalog = Array.isArray(result) ? result : (result && Array.isArray(result.models) ? result.models : []);
     modelCatalogState = result && result.source === 'fallback' ? 'offline' : 'ready';
+    if (provider === selectedProvider && modelCatalogState === 'ready' && modelCatalog.length > 0
+      && provider !== 'kilocode' && provider !== 'kilo'
+      && !modelCatalog.some((m) => m && m.id === selectedModel)) {
+      const prov = providersLib && typeof providersLib.getProvider === 'function'
+        ? providersLib.getProvider(provider)
+        : null;
+      const preferred = prov && prov.defaultModel && modelCatalog.some((m) => m && m.id === prov.defaultModel)
+        ? prov.defaultModel
+        : modelCatalog[0].id;
+      if (preferred) {
+        selectedModel = preferred;
+        savePreferences();
+      }
+    }
     if (view === 'models') {
       const query = input.value.trim();
       const choices = modelChoices(query);
       modelSelection = query ? 0 : Math.max(0, choices.findIndex((model) => model.id === selectedModel));
+      render();
+    } else if (view === 'providers' || view === 'home') {
       render();
     }
   }).catch(() => {
@@ -1779,6 +1798,7 @@ function executeCommand(line) {
           grounding: groundingLevel,
           customProviders,
         });
+        if (typeof gateway.invalidateProviderModelCache === 'function') gateway.invalidateProviderModelCache(id);
         loadModelCatalog(selectedProvider);
         chat.add({ role: 'system', text: `✓ Added and activated custom provider "${id}" (${protocol === 'anthropic-messages' ? 'Anthropic' : 'OpenAI-compatible'} · ${baseUrl}).\nRun /provider test ${id} to verify connectivity or /models to pick a model.` });
       }
@@ -1800,6 +1820,8 @@ function executeCommand(line) {
           grounding: groundingLevel,
           providerKeys,
         });
+        if (typeof gateway.invalidateProviderModelCache === 'function') gateway.invalidateProviderModelCache(id);
+        if (id === selectedProvider) loadModelCatalog(selectedProvider);
         chat.add({ role: 'system', text: `✓ Saved API key for "${id}" (${providersLib.maskKey(apiKey)}) in ~/.hhr/config.json (0600).` });
       }
     } else if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
@@ -6036,6 +6058,13 @@ async function main() {
       }
       return;
     }
+    if (view === 'models' && (key === 'return' || key === 'enter')) {
+      const query = input.value.trim();
+      const choices = modelChoices(query);
+      const exact = query ? choices.find((model) => model.id.toLowerCase() === query.toLowerCase()) : null;
+      applyModelChoice(exact || choices[modelSelection], query);
+      return;
+    }
     if (view === 'permissions' && ['up', 'down', 'wheelup', 'wheeldown'].includes(key)) {
       const down = key === 'down' || key === 'wheeldown';
       permissionSelection = key.startsWith('wheel')
@@ -6401,6 +6430,7 @@ async function main() {
   maybeShowOnboarding();
   render();
   setImmediate(async () => {
+    loadModelCatalog(selectedProvider);
     try {
       const [remote, manifestCheck] = await Promise.all([
         update.checkUpdate(VERSION).catch(() => null),

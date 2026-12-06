@@ -118,7 +118,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
     : null;
   if (skillRuntime) global.__hhrSkillRuntime = skillRuntime;
   let diffSanityChecked = false;
-  let narrationNudged = false;
+  let narrationNudges = 0;
   const preGroundedPaths = new Set();
   const skillSlotMsgs = new WeakSet();
   const syncActiveSkillsSlot = (msgList) => {
@@ -619,25 +619,26 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
             }
           }
           const answer = (res && res.text) || '';
+          if (tools.length > 0 && !forceFinalTextReply && answer && narrationNudges < 2) {
+            const trimmedAns = answer.trim().replace(/[\u2018\u2019]/g, "'");
+            const looksLikeNarration = (/\b(?:let me|i(?:'ll| will|'m| am)(?: now| going to)?|next,? i(?:'ll| will|'m| am)|now let(?:'s| me)|first,? i(?:'ll| will)|we(?:'ll| will| can) now)\s+(?:read|inspect|check|look|search|grep|find|list|open|edit|update|fix|write|patch|modify|implement|create|run|test|verify|apply|investigate|examine|explore|analyze|review)(?:ing)?\b/i.test(trimmedAns)
+              || (trimmedAns.length <= 350 && /^(?:inspecting|checking|reading|looking|searching|investigating|examining|exploring|analyzing|reviewing|opening|updating|fixing|editing|running|testing)\b/i.test(trimmedAns))
+              || (trimmedAns.length <= 280 && /:\s*$/.test(trimmedAns)))
+              && !/\b(?:no (?:change|edit|fix)s? (?:needed|required)|already fixed|nothing to (?:change|fix))\b/i.test(trimmedAns);
+            if (looksLikeNarration) {
+              narrationNudges += 1;
+              messages.push({ role: 'assistant', content: answer });
+              workflowGuard.upsertGuardNoteInMessages(
+                messages,
+                'Action required: you narrated your next step instead of invoking a tool. Call the concrete tool (read_file, grep, glob, edit_file, write_file, apply_patch, apply_multi, or run_command) now, or state your final answer directly if no tool call is needed.',
+              );
+              continue;
+            }
+          }
           if (needsLocalAction && !mutationPerformed && !forceFinalTextReply && toolCallsUsed === 0) {
             completeAgentWorkflow(workflowRun, step, true);
             step({ phase: 'error', text: 'This model returned an answer without using a local file or command tool, so no project change was made. Choose a tool-calling model and retry.' });
             return { answer: '', route };
-          }
-          if (needsLocalAction && !mutationPerformed && !forceFinalTextReply && toolCallsUsed > 0 && !narrationNudged && answer) {
-            const trimmedAns = answer.trim();
-            const looksLikeNarration = (/\b(?:let me|i(?:'ll| will) now|i am going to|next,? i(?:'ll| will)|now let(?:'s| me)|first,? i(?:'ll| will))\s+(?:read|inspect|edit|update|fix|write|patch|modify|implement|create|run|check|apply)\b/i.test(trimmedAns)
-              || (trimmedAns.length <= 280 && /:\s*$/.test(trimmedAns)))
-              && !/\b(?:no (?:change|edit|fix)s? (?:needed|required)|already fixed|nothing to (?:change|fix))\b/i.test(trimmedAns);
-            if (looksLikeNarration) {
-              narrationNudged = true;
-              messages.push({ role: 'assistant', content: answer });
-              workflowGuard.upsertGuardNoteInMessages(
-                messages,
-                'Action required: you narrated your next step instead of invoking a tool. Call the concrete tool (edit_file, write_file, apply_patch, apply_multi, or run_command) now, or state clearly why no changes are needed.',
-              );
-              continue;
-            }
           }
           if (needsLocalAction && mutationPerformed && !verificationPerformed) {
             const note = verificationAttempted

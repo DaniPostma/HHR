@@ -31,8 +31,21 @@ function isReasoningCapableProvider(providerId) {
 function buildModelListUrl(baseUrl) {
   const base = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (!base) return '';
-  const withoutModels = base.replace(/\/models$/i, '').replace(/\/+$/, '');
-  return `${withoutModels}/models`;
+  const withoutEndpoint = base
+    .replace(/\/(?:chat\/completions|completions|messages|models)$/i, '')
+    .replace(/\/+$/, '');
+  return `${withoutEndpoint}/models`;
+}
+
+function buildCandidateModelListUrls(baseUrl) {
+  const primary = buildModelListUrl(baseUrl);
+  if (!primary) return [];
+  const urls = [primary];
+  const root = primary.replace(/\/models$/i, '');
+  if (!/\/(?:v\d+|api)(?:\/|$)/i.test(root)) {
+    urls.push(`${root}/v1/models`);
+  }
+  return urls;
 }
 
 function resolveEffectiveThinkingLevel(overrideLevel) {
@@ -503,8 +516,16 @@ async function fetchUpstreamModels(entry) {
   return entry.request;
 }
 
-function configuredModels(current = DEFAULT_MODEL) {
+function configuredModels(current = DEFAULT_MODEL, providerId = null) {
   const values = String(process.env.HHR_MODELS || '').split(',').map((value) => value.trim()).filter(Boolean);
+  const active = String(providerId || activeProviderId() || 'kilocode').trim().toLowerCase();
+  if (active !== 'kilocode' && active !== 'kilo') {
+    const prov = providersModule ? providersModule.getProvider(active) : null;
+    const curated = prov && Array.isArray(prov.curatedModels) ? prov.curatedModels.map((m) => m.id).filter(Boolean) : [];
+    const isKiloFallback = KILO_FREE_FALLBACK.some((k) => k.id === current);
+    const seed = current && (!isKiloFallback || (prov && prov.defaultModel === current)) ? [current] : [];
+    return Array.from(new Set([...seed, ...values, ...curated].filter(Boolean)));
+  }
   return Array.from(new Set([current, ...values, ...KILO_FREE_FALLBACK.map((model) => model.id)].filter(Boolean)));
 }
 
@@ -621,6 +642,15 @@ async function fetchKiloModels() {
 
 const providerModelCache = new Map();
 
+function invalidateProviderModelCache(providerId = null) {
+  if (!providerId) {
+    providerModelCache.clear();
+    return;
+  }
+  const id = String(providerId).trim().toLowerCase();
+  if (id) providerModelCache.delete(id);
+}
+
 async function fetchProviderModels(provider) {
   if (!provider || !provider.baseUrl) return { models: [], source: 'fallback' };
   const cached = providerModelCache.get(provider.id);
@@ -674,25 +704,41 @@ async function fetchProviderModels(provider) {
   try {
     const headers = providersModule ? providersModule.buildAuthHeaders(provider, keyInfo.key) : {};
     delete headers['Content-Type'];
-    const modelListUrl = buildModelListUrl(provider.baseUrl);
+    const candidateUrls = buildCandidateModelListUrls(provider.baseUrl);
     const init = { headers, signal: controller.signal, cache: 'no-store' };
     if (isLoopbackUrl(provider.baseUrl)) {
       const dispatcher = getDirectDispatcher();
       if (dispatcher) init.dispatcher = dispatcher;
     }
-    const response = await fetch(modelListUrl, init);
-    if (!response.ok) throw new Error(`${provider.label} /models returned ${response.status}`);
-    const payload = await response.json();
+    let payload = null;
+    let lastStatus = 0;
+    for (let i = 0; i < candidateUrls.length; i += 1) {
+      const response = await fetch(candidateUrls[i], init);
+      lastStatus = response.status;
+      if (response.ok) {
+        payload = await response.json();
+        break;
+      }
+      if (response.status !== 404 && response.status !== 405) break;
+    }
+    if (!payload) throw new Error(`${provider.label} /models returned ${lastStatus}`);
     const rawList = Array.isArray(payload && payload.data)
       ? payload.data
-      : (Array.isArray(payload && payload.models) ? payload.models : (Array.isArray(payload) ? payload : []));
+      : (Array.isArray(payload && payload.models)
+        ? payload.models
+        : (Array.isArray(payload && payload.items)
+          ? payload.items
+          : (Array.isArray(payload && payload.result)
+            ? payload.result
+            : (Array.isArray(payload) ? payload : []))));
     const seen = new Set();
     const models = [];
     for (const item of rawList) {
-      const id = item && typeof item.id === 'string' ? item.id.trim() : '';
-      if (!id || !/^[a-zA-Z0-9~][a-zA-Z0-9._:/-]{0,159}$/.test(id) || seen.has(id)) continue;
+      const rawId = typeof item === 'string' ? item : (item && (item.id || item.name || item.model)) || '';
+      const id = String(rawId).trim();
+      if (!id || !/^[a-zA-Z0-9~@][a-zA-Z0-9._:/+@ -]{0,199}$/.test(id) || seen.has(id)) continue;
       seen.add(id);
-      models.push(toModelEntry(id, item));
+      models.push(toModelEntry(id, typeof item === 'object' && item ? item : { id }));
     }
     for (const item of curated) {
       if (item && item.id && !seen.has(item.id)) {
@@ -1829,6 +1875,8 @@ module.exports = {
   BUILTIN_MODELS: KILO_FREE_FALLBACK.map((model) => model.id),
   configuredModels,
   modelCatalog,
+  invalidateProviderModelCache,
+  buildModelListUrl,
   searchModelCatalog,
   modelDisplayName,
   providerDisplayName,

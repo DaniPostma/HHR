@@ -604,6 +604,40 @@ async function runAgentUnitTests() {
       { parts: { name: 'apply_multi', rawArguments: JSON.stringify({ edits: [{ path: 'alpha.js' }, { path: 'beta.js' }] }) } },
     ]);
     assert.strictEqual(horizonCheck.targets.length, 2, 'checkMultiHorizonReadiness must extract all apply_multi targets');
+
+    // Test 8T: Narration without tool calls (e.g. after "continue" -> "I’m inspecting...")
+    // must nudge the model to invoke a tool instead of stopping the response.
+    delete global.__hhrSessionGuard;
+    let roundT = 0;
+    let sawNudgeNote = false;
+    gateway.askWithTools = async ({ messages }) => {
+      roundT += 1;
+      if (roundT === 1) {
+        return {
+          route: 'mock',
+          text: 'I\u2019m inspecting the full gateway model catalog and provider-normalization implementations to find the concrete defect.',
+          toolCalls: [],
+        };
+      }
+      if (roundT === 2) {
+        sawNudgeNote = messages.some((m) => m && (m.role === 'system' || m.role === 'user') && /narrated your next step/i.test(String(m.content || '')));
+        return {
+          route: 'mock',
+          text: '',
+          toolCalls: [
+            { id: 't1', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'actual_target.js' }) } },
+          ],
+        };
+      }
+      return { route: 'mock', text: 'Found and inspected actual_target.js.', toolCalls: [] };
+    };
+    const resT = await agent.runTurnCore({
+      question: 'continue',
+      onToolCall: async () => true,
+      maxToolRounds: 4,
+    });
+    assert.strictEqual(sawNudgeNote, true, 'Narration like "I’m inspecting..." after "continue" must trigger a tool-call nudge');
+    assert.strictEqual(resT.answer, 'Found and inspected actual_target.js.');
   } finally {
     process.chdir(origCwd);
     delete global.__hhrSessionGuard;

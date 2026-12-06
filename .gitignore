@@ -19,6 +19,7 @@ compile_commands.json
 .env.*
 *.key
 *.pem
+.hhr/
 
 # OS & editor files
 .DS_Store

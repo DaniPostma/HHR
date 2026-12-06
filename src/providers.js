@@ -401,16 +401,26 @@ async function testProviderConnection(providerId, settingsOverride = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4000);
   try {
-    const modelsUrl = `${provider.baseUrl}/models`;
+    const root = String(provider.baseUrl || '').trim().replace(/\/+$/, '')
+      .replace(/\/(?:chat\/completions|completions|messages|models)$/i, '')
+      .replace(/\/+$/, '');
+    const candidates = [`${root}/models`];
+    if (!/\/(?:v\d+|api)(?:\/|$)/i.test(root)) candidates.push(`${root}/v1/models`);
     const headers = buildAuthHeaders(provider, key);
     delete headers['Content-Type'];
-    const res = await fetch(modelsUrl, { method: 'GET', headers, signal: controller.signal, cache: 'no-store' });
+    let res = null;
+    for (let i = 0; i < candidates.length; i += 1) {
+      res = await fetch(candidates[i], { method: 'GET', headers, signal: controller.signal, cache: 'no-store' });
+      if (res.ok || (res.status !== 404 && res.status !== 405)) break;
+    }
     const latencyMs = Date.now() - started;
-    if (res.ok) {
+    if (res && res.ok) {
       let count = null;
       try {
         const data = await res.json();
-        const list = Array.isArray(data && data.data) ? data.data : (Array.isArray(data) ? data : null);
+        const list = Array.isArray(data && data.data)
+          ? data.data
+          : (Array.isArray(data && data.models) ? data.models : (Array.isArray(data) ? data : null));
         if (list) count = list.length;
       } catch (_) {}
       return {
