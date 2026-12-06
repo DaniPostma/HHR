@@ -732,6 +732,8 @@ const { executeTool } = require('../src/tools');
   await runWebsearchUnitTests();
   const { runCliAndDevtoolsTests } = require('./unit/cli-and-devtools.test');
   await runCliAndDevtoolsTests();
+  const { runModalFocusTests } = require('./unit/modal-focus.test');
+  await runModalFocusTests();
   const { runSetupShellUnitTests } = require('./unit/setup-shell.test');
   await runSetupShellUnitTests();
 

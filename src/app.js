@@ -24,7 +24,7 @@ const { Input } = require('./input');
 const { Tabs, MAX_OPEN_SESSIONS } = require('./tabs');
 const { renderSidebar } = require('./ui/sidebar');
 const { extractAtToken, filterAtFiles, renderFilePicker } = require('./ui/file-picker');
-const { renderModelPickerOverlay } = require('./ui/model-picker');
+const { renderModelPickerOverlay, updateModelQuery } = require('./ui/model-picker');
 const { createCheckpointStore, renderRewindPickerOverlay } = require('./ui/rewind-picker');
 const gitOverlayMod = require('./ui/git-overlay');
 const historyOverlayMod = require('./ui/history-overlay');
@@ -260,6 +260,11 @@ let toolApprovalMode = 'ask';
 let showToolDetails = false;
 let pendingInputs = [];
 let modelSelection = 0;
+// The picker owns its filter text. Keeping it out of the readline buffer means
+// typing can never pollute the composer or re-open the slash menu behind the
+// modal, and Enter can be handled directly even though readline's writer is
+// guarded while the modal is open.
+let modelQuery = '';
 let modelCatalog = [];
 let modelCatalogState = 'idle';
 let modelCatalogProvider = null;
@@ -412,10 +417,39 @@ function sidebarSessionUsage(sessionId) {
   } else if (accepted != null && Number.isSafeInteger(usage.outputTokens) && usage.outputTokens > 0) {
     predictionPercent = Math.min(100, (accepted / usage.outputTokens) * 100);
   }
+  // Resolve the active model against the curated catalog so a paid route is
+  // never reported as free. Order: live catalog entry -> gateway metadata ->
+  // curated provider model -> unknown (treated as not free).
+  const activeModel = usage.model || selectedModel || '';
+  let freeRoute = null;
+  if (activeModel) {
+    const catalogEntry = modelCatalogProvider === selectedProvider
+      ? modelCatalog.find((entry) => entry && (entry.id === activeModel || entry === activeModel))
+      : null;
+    if (catalogEntry && typeof catalogEntry.free === 'boolean') {
+      freeRoute = catalogEntry.free;
+    } else {
+      const metadata = typeof gateway.modelMetadata === 'function' ? gateway.modelMetadata(activeModel) : {};
+      if (metadata && typeof metadata.free === 'boolean') {
+        freeRoute = metadata.free;
+      } else {
+        const prov = providersLib && typeof providersLib.getProvider === 'function'
+          ? providersLib.getProvider(selectedProvider)
+          : null;
+        const curated = prov && Array.isArray(prov.curatedModels) ? prov.curatedModels : [];
+        const hit = curated.find((entry) => (typeof entry === 'string' ? entry : entry && entry.id) === activeModel);
+        if (hit && typeof hit === 'object' && typeof hit.free === 'boolean') freeRoute = hit.free;
+      }
+    }
+  }
+  const priced = cost.sessionCost({ ...usage, free: freeRoute === true, model: activeModel });
   return {
     ...usage,
     predictedTokens: accepted,
     predictionPercent,
+    model: activeModel || null,
+    freeRoute,
+    costUsd: Number.isSafeInteger(usage.costUsd) ? usage.costUsd : priced.costUsd,
   };
 }
 
@@ -1380,6 +1414,7 @@ function handleProvidersKey({ key, str, ctrl }) {
       if (!row.active) useProviderById(row.id);
       input.clear();
       view = 'models';
+      input.setModalView('models');
       const choices = modelChoices('');
       modelSelection = Math.max(0, choices.findIndex((model) => model.id === selectedModel));
       loadModelCatalog(selectedProvider);
@@ -1532,6 +1567,22 @@ function modelChoices(query = '') {
     if (!byId.has(id)) {
       const metadata = typeof gateway.modelMetadata === 'function' ? gateway.modelMetadata(id) : {};
       byId.set(id, { ...metadata, id, label: gateway.modelDisplayName(id) });
+    }
+  }
+  // Before the first turn runs (and while the catalog request is still in
+  // flight) neither `live` nor `configured` has entries, so the picker used to
+  // render an empty list. Fall back to the curated provider catalog so the
+  // modal is usable immediately, with free/paid tags intact.
+  if (byId.size === 0 && modelCatalogState !== 'ready') {
+    const prov = providersLib && typeof providersLib.getProvider === 'function'
+      ? providersLib.getProvider(selectedProvider)
+      : null;
+    const curated = prov && Array.isArray(prov.curatedModels) ? prov.curatedModels : [];
+    for (const entry of curated) {
+      const id = typeof entry === 'string' ? entry : entry && entry.id;
+      if (!id || byId.has(id)) continue;
+      const metadata = typeof gateway.modelMetadata === 'function' ? gateway.modelMetadata(id) : {};
+      byId.set(id, { ...metadata, ...(typeof entry === 'object' ? entry : {}), id: String(id) });
     }
   }
   const needle = String(query || '').trim().toLowerCase();
@@ -3064,6 +3115,7 @@ function openModelsOverlay() {
   const currentModels = modelChoices('');
   modelSelection = Math.max(0, currentModels.findIndex((model) => model.id === selectedModel));
   view = 'models';
+  input.setModalView('models');
   loadModelCatalog(selectedProvider);
   render();
 }
@@ -4405,6 +4457,11 @@ function render() {
 }
 
 function renderFrame() {
+  // The composer's readline guard must follow the app's own view state: the
+  // models picker is modal, so every other view releases it.
+  if (typeof input.setModalView === 'function') {
+    input.setModalView(view === 'models' ? 'models' : null);
+  }
   scheduleActiveSessionSave();
   const w = process.stdout.columns || 80;
   const h = process.stdout.rows || 24;
@@ -4617,7 +4674,7 @@ function renderFrame() {
     content.push(center(gradientRule(Math.max(12, Math.min(40, w - 12)))));
     content.push('');
     content.push(center(theme.colors.dim('Checking for updates…')));
-  } else if (view === 'update') {
+  } else if (view === 'update' && updateInfo) {
     content.push(center(theme.bold(theme.colors.fg('⟐ hhr-ai'))));
     content.push(center(gradientRule(Math.max(12, Math.min(40, w - 12)))));
     content.push(center(theme.colors.muted('HYPER-HORIZON REASONING')));
@@ -4759,7 +4816,7 @@ function renderFrame() {
     })();
     if (modelPaletteMod) {
       try {
-        const mpLines = modelPaletteMod.renderModelPalette({ width: Math.min(w - 12, 96), query, choices, selectedId: selectedModel, selection: modelSelection });
+        const mpLines = modelPaletteMod.renderModelPalette({ width: Math.min(w - 12, 96), query, entries: choices, selectedId: selectedModel, selection: modelSelection });
         if (Array.isArray(mpLines) && mpLines.length) {
           content.push(...mpLines.slice(0, Math.max(1, h - 12)).map((line) => center(clipAnsiCells(String(line), w))));
           const statusLine0 = buildStatusLine(w);
@@ -5964,8 +6021,19 @@ async function main() {
       return;
     }
     if (view === 'models' && ((str && !ctrl) || key === 'backspace')) {
+      // Typing filters the picker in the modal itself; the composer must stay
+      // empty so the slash menu cannot re-open behind the overlay.
       modelSelection = 0;
+      input.clear();
       render();
+      return;
+    }
+    if (view === 'models' && (key === 'home' || key === 'end')) {
+      const choices = modelChoices(input.value);
+      if (choices.length) {
+        modelSelection = key === 'home' ? 0 : choices.length - 1;
+        render();
+      }
       return;
     }
     if (view === 'permissions' && ['up', 'down', 'wheelup', 'wheeldown'].includes(key)) {
@@ -6037,6 +6105,12 @@ async function main() {
       view = 'home';
       input.clear();
       render();
+      return;
+    }
+    if (view === 'models') {
+      // The picker is modal: swallow anything the branches above did not claim
+      // (arrows reaching prompt history, stray Enter, shortcuts) so keystrokes
+      // can never leak into the composer behind the overlay.
       return;
     }
     if (view === 'update' && updateModalState) {

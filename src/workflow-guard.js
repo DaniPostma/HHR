@@ -57,6 +57,50 @@ function estimateTokenCount(raw) {
 }
 
 // prunes timestamps older than 3600s and logs one outbound LLM request
+// evicts the oldest tool-call/result pairs when the active turn's result-context budget fills up;
+// keeps constraints/system notes and the newest `keepNewestTools` results, then reports reclaimed chars
+function evictOldestToolPairsForBudget(messages, guard, keepNewestTools = 6, keepChars = 3 * 60000) {
+  if (!Array.isArray(messages)) return 0;
+  const pairIndices = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (m && m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) pairIndices.push(i);
+  }
+  if (!pairIndices.length) return 0;
+  let reclaimed = 0;
+  let liveChars = 0;
+  let livePairs = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || typeof m.content !== 'string') continue;
+    if (m.role === 'tool' || (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length)) {
+      liveChars += m.content.length;
+      if (m.role === 'tool') livePairs += 1;
+    }
+  }
+  const evictable = pairIndices.slice(0, Math.max(0, pairIndices.length - keepNewestTools));
+  for (const start of evictable) {
+    if (liveChars <= keepChars && livePairs <= keepNewestTools) break;
+    const call = messages[start];
+    if (!call || call._hhrEvicted) continue;
+    const ids = new Set(call.tool_calls.map((tc) => tc && tc.id).filter(Boolean));
+    const results = ids.size ? messages.filter((m) => m && m.role === 'tool' && ids.has(m.tool_call_id)) : [];
+    const resultChars = results.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
+    if (resultChars <= 0) continue;
+    for (const m of results) {
+      if (typeof m.content !== 'string') continue;
+      const saved = estimateTokenCount(m.content);
+      if (guard && saved > 0) guard.tokensSavedEst = (guard.tokensSavedEst || 0) + saved;
+      m.content = '[Evicted tool output: older result dropped to free this turn\'s result-context budget. Re-run the tool if the output is needed again.]';
+    }
+    call._hhrEvicted = true;
+    reclaimed += resultChars;
+    liveChars -= resultChars;
+    livePairs -= results.length;
+  }
+  return reclaimed;
+}
+
 function recordModelRequest(guard) {
   if (!guard || !Array.isArray(guard.requestTimestamps)) return null;
   const now = Date.now();
@@ -1158,6 +1202,7 @@ module.exports = {
   compactToolResultForHistory,
   dedupeStaleReadsInMessages,
   pruneOldToolOutputsInPlace,
+  evictOldestToolPairsForBudget,
   upsertGuardNoteInMessages,
   computeSessionSavingsReport,
   buildPreEditGroundingHeader,

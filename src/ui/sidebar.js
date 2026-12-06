@@ -253,6 +253,10 @@ function renderSidebar(width, options = {}) {
   const cacheWriteTok = Math.max(0, Number(usage.cacheWriteTokens) || 0);
   const cacheHitPct = inTok > 0 ? Math.min(100, Math.round((cacheReadTok / inTok) * 100)) : 0;
   const costNum = Number(usage.costUsd);
+  // Never infer "free route" from a zero/missing dollar amount: a paid model
+  // with no priced tokens yet is still paid. Only an explicit freeRoute===true
+  // (resolved from the curated catalog / pricing table in app.js) may claim it.
+  const costIsFree = usage.freeRoute === true;
   const hasCost = Number.isFinite(costNum) && costNum > 0;
   const estCost = Number.isFinite(costNum) ? `$${costNum.toFixed(3)}` : '$0.000';
   const contextLimit = Math.max(1024, Number(usage.contextLimit || options.contextLimit) || 128000);
@@ -264,7 +268,7 @@ function renderSidebar(width, options = {}) {
   contentRows.push(buildSectionHeader('TOKENS & CACHE', innerWidth, borderSet));
   contentRows.push(buildFieldRow(glyphs.tri, paint.fg, 'In / Out', `${formatCompactTokens(inTok)} / ${formatCompactTokens(outTok)}`, paint.fg, innerWidth));
   contentRows.push(buildFieldRow(glyphs.tri, cacheReadTok > 0 ? paint.ok : paint.dim, 'Cache R/W', `${formatCompactTokens(cacheReadTok)} (${cacheHitPct}%) / ${formatCompactTokens(cacheWriteTok)}`, paint.dim, innerWidth));
-  contentRows.push(buildFieldRow(glyphs.tri, hasCost ? paint.warn : paint.ok, 'Cost', hasCost ? estCost : `${estCost} (free route)`, hasCost ? paint.warn : paint.ok, innerWidth));
+  contentRows.push(buildFieldRow(glyphs.tri, hasCost ? paint.warn : paint.ok, 'Cost', hasCost ? estCost : (costIsFree ? `${estCost} (free route)` : estCost), hasCost ? paint.warn : paint.ok, innerWidth));
   contentRows.push(formatTokenBarRow(contextTok, contextLimit, innerWidth));
   contentRows.push('');
 

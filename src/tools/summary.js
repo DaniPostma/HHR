@@ -45,6 +45,10 @@ function summaryFor(name, args, result) {
           ? `${target}:${start}-${end}`
           : target;
       }
+    } else if (tool === 'read_history') {
+      derived = String(safeArgs.query || '').trim();
+    } else if (tool === 'read_constraints') {
+      derived = 'session constraints';
     } else if (SIMPLE_PATH_TOOLS.has(tool)) {
       derived = String(safeArgs.path || (tool === 'write_file' || tool === 'edit_file' || tool === 'list_files' ? '' : '.')).trim();
     } else if (tool === 'apply_patch') {

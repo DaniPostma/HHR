@@ -333,6 +333,9 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
       let forceFinalTextReply = false;
       let lastToolCallSig = '';
       let consecutiveIdenticalCalls = 0;
+      // Session memory (memoryflow.md): one compact entry per tool result, so a
+      // finished turn records what it actually did without storing payloads.
+      const toolCallLog = [];
       // 1.6.0: per-turn usage summary, emitted right after each done-phase
       // event so the UI can show what a turn actually did.
       const emitTurnSummary = () => {
@@ -359,6 +362,20 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
           thinkingChars: totalThinkingChars,
           durationMs,
         });
+        // Session memory (memoryflow.md): persist the finished turn so long
+        // runs can be searched back with read_history instead of replaying the
+        // whole conversation into the next prompt.
+        try {
+          const record = tools.recordTurn
+            ? tools.recordTurn(process.cwd(), {
+              request: prompt,
+              response: finalAnswerText || '',
+              tools: toolCallLog.slice(),
+              summary: `rounds=${turnRounds} tools=${toolCallsUsed} files=${changedPaths.size}`,
+            })
+            : null;
+          if (record) step({ phase: 'memory', line: record.line, turns: record.turns, bytes: record.bytes });
+        } catch (_) { /* memory recording must never break a finished turn */ }
       };
 
       // Silk 1.5.0 plan-before-act (additive): for multi-step local work, ask
@@ -901,6 +918,19 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
               Math.min(MAX_TOOL_RESULT_CHARS, 16000),
               sessionGuard,
             );
+            // Budget full mid-turn: evict the oldest tool-call/result pairs instead of dropping the
+            // newest output, so long loops never go blind. Constraints/system notes are untouched.
+            if (MAX_TOOL_HISTORY_CHARS - toolHistoryChars < Math.min(MAX_TOOL_RESULT_CHARS, 16000)) {
+              const reclaimed = workflowGuard.evictOldestToolPairsForBudget(messages, sessionGuard, 6, MAX_TOOL_HISTORY_CHARS / 2);
+              if (reclaimed > 0) {
+                toolHistoryChars = Math.max(0, toolHistoryChars - reclaimed);
+                workflowGuard.upsertGuardNoteInMessages(
+                  messages,
+                  `Result-context budget reclaimed: evicted ${reclaimed} chars of older tool output.`,
+                );
+                step({ phase: 'workflow', stage: 'context-evict', text: `Evicted ${reclaimed} chars of older tool output to keep this turn running.` });
+              }
+            }
             const budget = Math.max(0, MAX_TOOL_HISTORY_CHARS - toolHistoryChars);
             content = budget > 0
               ? compactedRaw.slice(0, Math.min(MAX_TOOL_RESULT_CHARS, budget))
@@ -915,7 +945,7 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
             } else if (checkKind && !result.ok) {
               content += `\nVerification attempt (${checkKind}) failed; inspect the output, fix any issue, and retry if appropriate.`;
             }
-            toolHistoryChars += content.length;
+            toolHistoryChars = budget > 0 ? toolHistoryChars + content.length : 0;
             step({
               phase: result.ok ? 'tool-result' : 'tool-denied',
               text: `${result.name || parts.name}: ${result.ok ? 'completed' : /^Denied:/i.test(result.result) ? 'denied' : 'failed'}`,
@@ -941,6 +971,13 @@ async function runTurnCore({ question, history = [], onStep, onChunk, onToolCall
             ? String(content)
             : (result && result.ok ? '(completed with empty output)' : '(tool failed with no error text)');
           messages.push({ role: 'tool', tool_call_id: parts.id, content: finalToolContent });
+          // Session memory: one bounded line per call, no payloads.
+          toolCallLog.push({
+            name: result.name,
+            ok: result.ok !== false,
+            detail: previewOfText(result.result, 120),
+          });
+          if (toolCallLog.length > 40) toolCallLog.splice(0, toolCallLog.length - 40);
 
           // Silk 1.5.0 (additive): per-step workflow progress, then one
           // replan attempt after a genuine tool failure. User denials,

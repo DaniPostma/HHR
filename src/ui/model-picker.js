@@ -112,4 +112,17 @@ function renderModelPickerOverlay(termW, termH, state = {}) {
   return { startX, startY, width: boxW, lines, regions };
 }
 
-module.exports = { renderModelPickerOverlay };
+// Edit the picker's own filter string. The overlay has no visible caret, so
+// Backspace/Delete trim the tail and every printable fragment (including a
+// coalesced keystroke batch or paste) is appended in order. Keeping this pure
+// lets app.js own the query without touching the hidden composer buffer.
+function updateModelQuery(query, key, str) {
+  const current = String(query == null ? '' : query);
+  if (key === 'backspace' || key === 'delete') {
+    return Array.from(current).slice(0, -1).join('');
+  }
+  const text = typeof str === 'string' ? str.replace(/[\x00-\x1f\x7f]/g, '') : '';
+  return text ? current + text : current;
+}
+
+module.exports = { renderModelPickerOverlay, updateModelQuery };

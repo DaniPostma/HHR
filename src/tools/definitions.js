@@ -493,6 +493,37 @@ const TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'read_constraints',
+      description: 'Read the active constraint sheet of this session (`.hhr/sessions/{SESSION_ID}_constraints.txt`): active goals, hard constraints, file paths and key decisions, always kept under 100 lines. Cheapest way to reload what the session must not forget.',
+      parameters: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_history',
+      description: 'Search this session’s append-only transcript (`.hhr/sessions/{SESSION_ID}_history.txt`) and return line-numbered matching blocks. Use it for exact past outputs, diffs or tracebacks — never read the whole history file; page through a block with read_file start_line/end_line.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Literal text to find, or a regular expression when regex is true.' },
+          regex: { type: 'boolean', description: 'Treat query as a JavaScript RegExp (case-insensitive); defaults to a literal substring scan.' },
+          before: { type: 'integer', minimum: 0, description: 'Context lines before each match (default 2).' },
+          after: { type: 'integer', minimum: 0, description: 'Context lines after each match (default 2).' },
+          max_matches: { type: 'integer', minimum: 1, description: 'Maximum matching lines to return (default 40, cap 200).' },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+    },
+  },
 ];
 
 module.exports = TOOL_DEFINITIONS;

@@ -153,6 +153,20 @@ class Input {
     // CC19: short-lived memo for @-mention suggestions (invalidated per
     // keystroke and on close(); see mentionSuggestions).
     this._mentionMemo = null;
+    // Modals that own the keyboard: while view lock is non-empty readline must
+    // not re-dispatch arrow keys to its own line editor (Up/Down recall would
+    // rewrite the hidden prompt behind the overlay).
+    this._modalView = null;
+    this._readlineKeyGuardInstalled = false;
+    // The guard and the captured original are per instance: installing the
+    // guarded writer on the shared Interface prototype would leak the modal
+    // lock into every other readline user.
+    this._ttyWriteOriginal = null;
+    this._ttyWriteGuard = (key, ...rest) => {
+      if (this._modalView) return;
+      const original = this._ttyWriteOriginal;
+      if (typeof original === 'function') return original.call(this.rl, key, ...rest);
+    };
 
     const sink = new Writable({ write() {} });
 
@@ -179,6 +193,9 @@ class Input {
     });
 
     this._dispatchKey = (event) => {
+      // modals own the keyboard: fresh readline keypresses may still fire
+      // before the guard installs, so drop stray text/backspace/enter here.
+      if (this._modalView && event && this._isModalLeak(event)) return;
       if (this._onKey) this._onKey(event);
     };
     // readline consumes Ctrl+C itself and emits SIGINT on the interface. It
@@ -474,6 +491,53 @@ class Input {
     return this;
   }
 
+  // Modals own the keyboard while they are open. readline re-dispatches
+  // `keypress` to its own line editor synchronously after this handler, so an
+  // arrow key would recall prompt history and rewrite the hidden buffer (and
+  // with it the slash menu) behind the overlay. Install the guard from inside
+  // the key handler for the same reason.
+  setModalView(name) {
+    this._modalView = name || null;
+    if (this._modalView) this._installReadlineKeyGuard();
+    else this._releaseReadlineKeyGuard();
+  }
+
+  _installReadlineKeyGuard() {
+    // Idempotent and re-runnable: setModalView() may switch between modals, and
+    // readline reinstalls its own writer whenever the Interface gets reset.
+    const rl = this.rl;
+    if (!rl || this._readlineKeyGuardInstalled) return;
+    const original = rl._ttyWrite;
+    if (typeof original !== 'function') return;
+    // Only patch this instance: the shared readline prototype stays untouched.
+    this._ttyWriteOriginal = rl._ttyWrite;
+    rl._ttyWrite = this._ttyWriteGuard;
+    this._readlineKeyGuardInstalled = true;
+  }
+
+  _releaseReadlineKeyGuard() {
+    // Bind the arrow/history writer the interface had before we patched it.
+    if (!this._ttyWriteOriginal && this.rl && typeof this.rl._ttyWrite === 'function') {
+      this._ttyWriteOriginal = this.rl._ttyWrite;
+    }
+    if (!this._readlineKeyGuardInstalled) return;
+    if (this.rl && this.rl._ttyWrite === this._ttyWriteGuard) {
+      this.rl._ttyWrite = this._ttyWriteOriginal || this._ttyWriteGuard;
+    }
+    this._ttyWriteOriginal = null;
+    this._readlineKeyGuardInstalled = false;
+  }
+
+  // Text, backspace and enter must never reach the main input while a modal
+  // is open: they would pollute the prompt and re-open the slash menu behind
+  // the overlay. Navigation keys still go through so the modal can use them.
+  _isModalLeak(event) {
+    if (!event) return false;
+    if (event.ctrl || event.meta) return false;
+    if (event.key === 'backspace' || event.key === 'delete') return true;
+    return this._isInsertableChar(event.str, event);
+  }
+
   // --- CC19 @-mention support ----------------------------------------------
   // The "@ghost" suggestion line and Tab completion. Both are read-only over
   // the line buffer: the paste pipeline, char coalescing and cursor handling
@@ -603,6 +667,7 @@ class Input {
   }
 
   close() {
+    this._releaseReadlineKeyGuard();
     if (this._animUnsubscribe) {
       try { this._animUnsubscribe(); } catch (e) {}
       this._animUnsubscribe = null;

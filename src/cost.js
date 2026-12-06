@@ -29,6 +29,48 @@ function group(n) {
   return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
+// Per-1M-token USD prices for the paid routes hhr can reach. Keys are matched
+// against the model id with a longest-prefix rule, so `deepseek-chat` and
+// `deepseek-reasoner` are priced separately rather than blended. Anything not
+// in the table falls back to the conservative blended estimate below; the
+// caller decides free vs paid from the curated catalog's `free` flag, so a
+// miss here never silently labels a paid model free.
+const PRICE_PER_1M = Object.freeze({
+  'deepseek-chat': Object.freeze({ input: 0.27, output: 1.1 }),
+  'deepseek-reasoner': Object.freeze({ input: 0.55, output: 2.19 }),
+  'gpt-4o-mini': Object.freeze({ input: 0.15, output: 0.6 }),
+  'gpt-4o': Object.freeze({ input: 2.5, output: 10 }),
+  'claude-sonnet-4': Object.freeze({ input: 3, output: 15 }),
+  'kimi-k2': Object.freeze({ input: 0.6, output: 2.5 }),
+});
+
+const BLENDED_USD_PER_1M = 1.5; // Conservative fallback when the route is unpriced.
+
+function priceFor(modelId) {
+  const id = String(modelId || '').toLowerCase();
+  if (!id) return null;
+  let best = null;
+  for (const key of Object.keys(PRICE_PER_1M)) {
+    if (id === key || id.startsWith(`${key}-`) || id.startsWith(`${key}.`) || id.includes(`/${key}`)) {
+      if (!best || key.length > best.length) best = key;
+    }
+  }
+  return best ? PRICE_PER_1M[best] : null;
+}
+
+// estimateCostUsd(input, output, cacheRead, modelId) -> USD float.
+// Cached reads are billed at the input rate (the common discount-free
+// baseline); output tokens at the output rate.
+function estimateCostUsd(input, output, cacheRead, modelId) {
+  const billed = (safeTokens(input) + safeTokens(cacheRead)) / 1000000;
+  const generated = safeTokens(output) / 1000000;
+  const price = priceFor(modelId);
+  const usd = price
+    ? billed * price.input + generated * price.output
+    : (billed + generated) * BLENDED_USD_PER_1M;
+  return Number(usd.toFixed(6));
+}
+
 function padLeft(text, width) {
   return ' '.repeat(Math.max(0, width - text.length)) + text;
 }
@@ -62,13 +104,20 @@ function sessionCost(usage) {
       total: turnInput + turnOutput + turnCache,
     };
   });
+  // Paid routes need a real dollar figure; free routes are honest with tokens
+  // alone. `free` is resolved upstream from the curated model catalog, so a
+  // paid model is never reported as free just because tokens are unpriced.
+  const isFree = typeof source.free === 'boolean' ? source.free : true;
+  const total = input + output + cacheRead;
   return {
     input,
     output,
     cacheRead,
-    total: input + output + cacheRead,
+    total,
     turns: perTurn.length,
-    estimatedFree: true, // DXN1 free tiers — tokens are the honest metric.
+    estimatedFree: isFree,
+    costUsd: isFree ? 0 : estimateCostUsd(input, output, cacheRead, source.model),
+    model: source.model || null,
     perTurn,
   };
 }
@@ -173,4 +222,4 @@ function renderCostReport(data, width, opts) {
   return lines;
 }
 
-module.exports = { sessionCost, renderCostReport };
+module.exports = { sessionCost, renderCostReport, estimateCostUsd, priceFor };

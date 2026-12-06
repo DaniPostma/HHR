@@ -632,7 +632,7 @@ function searchModels(models, query) {
 }
 
 function renderModelPalette(options = {}) {
-  const { width, selection = 0, query = '', models = [], selectedId = '', catalogState = '' } = options || {};
+  const { width, selection = 0, query = '', entries: passedEntries = [], choices = [], models = [], selectedId = '', catalogState = '' } = options || {};
   const terminalWidth = Math.max(1, Math.floor(Number(width) || 80));
   const needle = String(query || '').trim().toLowerCase();
   // The caller owns filtering and order: index.js passes modelChoices(query),
@@ -641,7 +641,7 @@ function renderModelPalette(options = {}) {
   // yet still fire on Enter, or the highlight could land on a different model
   // than the one applied. So render the given list verbatim; searchModels()
   // stays exported for callers that need palette-side search.
-  const entries = Array.isArray(models) ? models.slice() : [];
+  const entries = passedEntries || choices || (Array.isArray(models) ? models.slice() : []);
   const activeIndex = Math.max(0, Math.min(Math.max(0, entries.length - 1), Number(selection) || 0));
 
   if (terminalWidth < 18) {

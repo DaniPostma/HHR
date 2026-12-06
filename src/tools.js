@@ -142,6 +142,54 @@ try {
   if (candidate && typeof candidate.readSettings === 'function') settingsModule = candidate;
 } catch (_) { settingsModule = null; }
 
+// Session memory (memoryflow.md): the append-only transcript and constraint
+// sheet behind the read_history / read_constraints tools. Guarded like every
+// sibling above — when the module is absent the two tools report themselves
+// unavailable and nothing else changes. One instance per project directory
+// stands in for the session file because executeTool is stateless.
+let sessionMemoryModule = null;
+try {
+  const candidate = require('./session-memory');
+  if (candidate && typeof candidate.createSessionMemory === 'function' && typeof candidate.formatSearch === 'function' && typeof candidate.formatTurn === 'function') sessionMemoryModule = candidate;
+} catch (_) { sessionMemoryModule = null; }
+
+const sessionMemoryCache = new Map();
+function sessionMemoryFor(base) {
+  if (!sessionMemoryModule) return null;
+  // createSessionMemory() takes the `.hhr/` root itself (see memoryRoot), so
+  // resolve it against the same project base the other tools operate on. The
+  // key and the directory are the same value: two different keys for one
+  // directory would hand back a memory bound to a different transcript.
+  const root = base || process.cwd();
+  const directory = path.join(root, '.hhr');
+  // createSessionMemory() mints a fresh session file per instance, so the
+  // session id is pinned to the project root: every turn of one run must land
+  // in the same transcript that read_history searches back through.
+  const sessionId = process.env.HHR_SESSION_ID || `${process.pid}:${base || process.cwd()}`;
+  if (!sessionMemoryCache.has(root)) {
+    try {
+      sessionMemoryCache.set(root, sessionMemoryModule.createSessionMemory({ directory, project: path.basename(base || process.cwd()), sessionId, stable: true }));
+    } catch (_) {
+      sessionMemoryCache.set(root, null);
+    }
+  }
+  return sessionMemoryCache.get(root);
+}
+
+// The agent loop records each finished turn through this export. It reuses the
+// cached instance for the project root, so the transcript the read_history tool
+// searches is exactly the one turns are appended to. Never throws: a recording
+// failure must not take down a completed turn.
+function recordTurn(base, turn) {
+  const memory = sessionMemoryFor(base);
+  if (!memory || !sessionMemoryModule || typeof sessionMemoryModule.formatTurn !== 'function') return null;
+  try {
+    return sessionMemoryModule.formatTurn(memory, turn);
+  } catch (_) {
+    return null;
+  }
+}
+
 // Hook config is session-level (loaded once, on the first executeTool call
 // that can run hooks). With no hooks configured the steady-state cost of the
 // integration is two array-length checks — no settings I/O and no spawns.
@@ -1264,6 +1312,29 @@ async function executeTool(name, args = {}, options = {}) {
           outcome.skillEvent = res;
           break;
         }
+        case 'read_constraints': {
+          const memory = sessionMemoryFor(base);
+          if (!memory) { outcome = result(false, 'session memory is unavailable in this install.'); break; }
+          const sheet = memory.readConstraints();
+          outcome = result(true, sheet.trim()
+            ? sheet
+            : 'Constraint sheet is empty. Record goals and hard constraints by editing '
+              + `${memory.constraintsPath.replace(`${base}${path.sep}`, '')} (keep it under 100 lines).`);
+          break;
+        }
+        case 'read_history': {
+          const memory = sessionMemoryFor(base);
+          if (!memory) { outcome = result(false, 'session memory is unavailable in this install.'); break; }
+          const found = memory.searchHistory(args.query, {
+            regex: args.regex === true,
+            before: args.before,
+            after: args.after,
+            maxMatches: args.max_matches,
+          });
+          if (found.error) { outcome = result(false, found.error); outcome.category = 'invalid_args'; break; }
+          outcome = result(true, sessionMemoryModule.formatSearch(found, args.query));
+          break;
+        }
         case 'write_file': outcome = await writeFile(args, toolOptions, base); break;
         case 'edit_file': outcome = await editFile(args, toolOptions, base); break;
         case 'apply_patch': outcome = await applyPatch(args, toolOptions, base); break;
@@ -1396,4 +1467,4 @@ async function executeToolsParallel(calls, options = {}) {
 // shared instance (null when task-state.js is absent) so the agent layer can
 // subscribe to { phase:'tasks', tasks } change events via taskState.onChange
 // or reset the plan between turns via taskState.reset().
-module.exports = { TOOL_DEFINITIONS, TOOLS: TOOL_DEFINITIONS, executeTool, executeToolsParallel, toolParallelCap, cancelActiveCommands, summaryFor, previewOf, validateArgs: validateToolArgs, classifyFailure, taskState: taskStateModule ? taskStateModule.shared : null };
+module.exports = { TOOL_DEFINITIONS, TOOLS: TOOL_DEFINITIONS, executeTool, executeToolsParallel, toolParallelCap, cancelActiveCommands, summaryFor, previewOf, validateArgs: validateToolArgs, classifyFailure, recordTurn, taskState: taskStateModule ? taskStateModule.shared : null };
